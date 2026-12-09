@@ -1,0 +1,31 @@
+# EDF6 Mod Platform
+
+**1.0.0 · Windows x64**
+
+EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
+
+[BlueAmulet/EDFModLoader](https://github.com/BlueAmulet/EDFModLoader) is the main compatibility reference for the legacy plugin ABI, loose-file support and Patcher grammar. EDF6ML is an independent community project.
+
+## Build and install
+
+Use Windows x64 and PowerShell 5.1 or later. The build was verified with Zig 0.14.1. Run `BUILD_MOD_PLATFORM.cmd` or `.\BUILD.ps1 -Target ModPlatform`. Set `EDF6_ZIG` to the full executable path if Zig is unavailable on PATH or in the local tooling directory. The build places the three Windows DLLs in `OUTPUT_MOD_PLATFORM/`.
+
+1. Close EDF6.
+2. Back up your saves, `Mods` and existing loader DLLs. Preserve EDF6ML’s mission and weapon registries when upgrading. Remove standalone MPPP and HAKKEN runtime DLLs from the active mod setup before migrating.
+3. Copy the three files from `OUTPUT_MOD_PLATFORM/` into the game directory, preserving these paths.
+
+| File | Location relative to the game directory |
+| --- | --- |
+| WinMM proxy | `winmm.dll` |
+| Patcher plugin | `Mods/Plugins/Patcher.dll` |
+| Platform core | `Mods/.edf6ml/EDF6MLCore.dll` |
+
+Start EDF6 normally. Mod discovery and plugin initialization happen at startup. Restart EDF6 after changing the mod set.
+
+## License and credits
+
+Project-owned code and documentation are under the [MIT License](LICENSE). Upstream copyright and permission notices are in [NOTICE](NOTICE).
+
+Thanks to **BlueAmulet** for EDFModLoader and Patcher, **AUK233** for EDF6ModPlugin/MPPP and EDF Tools, and **FevGrave (HAKKEN)** for EWC/EMPC and permission to adapt FevGrave’s EWC/EMPC code. MPPP-derived compatibility code retains its upstream MIT notice. Thanks also to **Kittopia Creator (KCreator)**, **Ktaro**, **zeddidragon / Tony Sæle (SGOTT)**, **Souzooka**, **mp-s**, **toliner** and the **EDF modding Discord community** for research, tooling, patches and compatibility reports.
+
+EARTH DEFENSE FORCE belongs to its respective owners. EDF6ML has no affiliation with SANDLOT or D3PUBLISHER.

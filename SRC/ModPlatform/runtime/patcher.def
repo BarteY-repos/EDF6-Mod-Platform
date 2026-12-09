@@ -1,0 +1,5 @@
+LIBRARY Patcher
+EXPORTS
+  EML4_Load @1
+  EML5_Load @2
+  EML6_Load @3

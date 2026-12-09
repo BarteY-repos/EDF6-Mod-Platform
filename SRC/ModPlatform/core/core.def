@@ -1,0 +1,5 @@
+LIBRARY EDF6MLCore
+EXPORTS
+    EDF6MLCore_PrepareW
+    EDF6MLCore_GetProgress
+    EDF6MLCore_GetExecScopeCell
