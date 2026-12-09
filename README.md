@@ -6,6 +6,11 @@ EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**
 
 [BlueAmulet/EDFModLoader](https://github.com/BlueAmulet/EDFModLoader) is the main compatibility reference for the legacy plugin ABI, loose-file support and Patcher grammar. EDF6ML is an independent community project.
 
+> [!NOTE]
+> **Session V3 (experimental, off by default)** checks that players have matching MissionBundle content and maps the host's selected pack to each player's local slot.
+>
+> To try it, set `SessionV3Experimental=1` under `[Runtime]` in `EDF6ML.ini` in the game folder, then restart EDF6. Use the same build and matching bundle content on each PC. Two-PC verification is still pending. [Configuration guide](https://github.com/BarteY-repos/EDF6-Mod-Platform/wiki/Configuration-and-Recovery)
+
 ## Build and install
 
 Use Windows x64 and PowerShell 5.1 or later. The build was verified with Zig 0.14.1. Run `BUILD_MOD_PLATFORM.cmd` or `.\BUILD.ps1 -Target ModPlatform`. Set `EDF6_ZIG` to the full executable path if Zig is unavailable on PATH or in the local tooling directory. The build places the three Windows DLLs in `OUTPUT_MOD_PLATFORM/`.
