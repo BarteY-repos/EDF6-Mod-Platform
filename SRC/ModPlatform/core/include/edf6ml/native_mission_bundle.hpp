@@ -22,6 +22,7 @@
 #include "edf6ml/native_rab.hpp"
 #include "edf6ml/native_atomic_file.hpp"
 #include "edf6ml/native_sgo.hpp"
+#include "edf6ml/native_snapshot.hpp"
 #include "edf6ml/native_vanilla.hpp"
 #include "edf6ml/sha256_tiny.hpp"
 namespace edf6ml::core::missionbundle {
@@ -49,7 +50,7 @@ struct LegacyLoosePack{int slot=-1;fs::path dir;std::string rel;std::vector<std:
 struct FileRoute{int slot=-1;char scope='P';std::string tail;fs::path target;};
 struct SemanticOverlay{std::string target,rel,sha256;fs::path path;};
 struct ThumbnailClaim;
-struct Result{std::string generation,bundle_set_sha256,active_map,provider_map,entitlement_policy,mode_list,registry_json;std::vector<Allocation>allocations;std::vector<LegacyLoosePack>legacy_loose;std::size_t hakken_loose{};std::vector<FileRoute>file_routes;std::vector<std::string>dependency_paths;std::vector<SemanticOverlay>semantic_overlays;std::vector<ThumbnailClaim>thumbnails;std::vector<RuntimePlugin>runtime_plugins;Array bundle_fingerprints,allocation_identities,session_content;};
+struct Result{std::string generation,bundle_set_sha256,active_map,provider_map,entitlement_policy,mode_list,registry_json;std::vector<Allocation>allocations;std::vector<LegacyLoosePack>legacy_loose;std::size_t hakken_loose{},metadata_hits{},metadata_misses{};std::vector<FileRoute>file_routes;std::vector<std::string>dependency_paths;std::vector<SemanticOverlay>semantic_overlays;std::vector<ThumbnailClaim>thumbnails;std::vector<RuntimePlugin>runtime_plugins;Array bundle_fingerprints,allocation_identities,session_content;};
 inline constexpr std::string_view kVanillaParityTemplate="vanilla_by_parity";
 inline constexpr std::string_view kEntitlementBaseOwned="BASE_OWNED";
 inline constexpr std::string_view kEntitlementLegacyParity="LEGACY_PARITY";
@@ -169,7 +170,27 @@ const auto pw=p.wstring();const DWORD a=GetFileAttributesW(pw.c_str());if(a==INV
 return false;}
 inline bool within(const fs::path&child,const fs::path&parent){std::error_code ec1,ec2;auto c=fs::weakly_canonical(child,ec1),p=fs::weakly_canonical(parent,ec2);if(ec1||ec2)return false;auto cf=fold(path_utf8(c)),pf=fold(path_utf8(p));while(pf.size()>1&&pf.back()=='/')pf.pop_back();return cf==pf||(cf.size()>pf.size()&&cf.compare(0,pf.size(),pf)==0&&cf[pf.size()]=='/');}
 inline void validate_tree(const fs::path&root){if(linkish(root))throw std::runtime_error("MissionBundle link/junction/reparse root refused: "+root.string());for(auto it=fs::recursive_directory_iterator(root,fs::directory_options::none);it!=fs::recursive_directory_iterator();++it){if(linkish(it->path())){if(it->is_directory())it.disable_recursion_pending();throw std::runtime_error("MissionBundle link/junction/reparse entry refused: "+it->path().string());}if(!within(it->path(),root))throw std::runtime_error("MissionBundle tree escapes root: "+it->path().string());}}
-inline Object tree_manifest(const fs::path&root){Object rows;if(!fs::exists(root))return rows;if(linkish(root))throw std::runtime_error("MissionBundle dependency link/junction refused: "+root.string());auto add=[&](const fs::path&p,std::string rel){auto b=read_bytes(p);Object r;r["bytes"]=double(b.size());r["sha256"]=sha_bytes(b);rows[std::move(rel)]=std::move(r);};if(fs::is_regular_file(root)){add(root,path_utf8(root.filename()));return rows;}if(!fs::is_directory(root))throw std::runtime_error("MissionBundle dependency is neither file nor directory: "+root.string());std::vector<fs::path> files;for(auto it=fs::recursive_directory_iterator(root);it!=fs::recursive_directory_iterator();++it){if(linkish(it->path()))throw std::runtime_error("MissionBundle dependency link/junction refused: "+it->path().string());if(it->is_regular_file())files.push_back(it->path());}std::sort(files.begin(),files.end(),[&](const fs::path&a,const fs::path&b){return fold(path_utf8(fs::relative(a,root)))<fold(path_utf8(fs::relative(b,root)));});for(auto&p:files)add(p,path_utf8(fs::relative(p,root)));return rows;}
+using SourceHashes=snapshot::FileIndex;
+inline std::string source_sha(const fs::path&path,const SourceHashes*index){
+    return index?index->digest(path):snapshot::file_sha(path);
+}
+inline Object tree_manifest(const fs::path&root,const SourceHashes*index=nullptr){
+    Object rows;
+    if(!fs::exists(root))return rows;
+    if(linkish(root))throw std::runtime_error("MissionBundle dependency link/junction refused: "+root.string());
+    auto add=[&](const fs::path&p,std::string rel){
+        Object r;r["bytes"]=double(fs::file_size(p));r["sha256"]=source_sha(p,index);
+        rows[std::move(rel)]=std::move(r);
+    };
+    if(fs::is_regular_file(root)){add(root,path_utf8(root.filename()));return rows;}
+    if(!fs::is_directory(root))throw std::runtime_error("MissionBundle dependency is neither file nor directory: "+root.string());
+    // Object is an ordered map. Avoid canonicalizing both paths on every sort comparison.
+    for(const auto&e:fs::recursive_directory_iterator(root)){
+        if(linkish(e.path()))throw std::runtime_error("MissionBundle dependency link/junction refused: "+e.path().string());
+        if(e.is_regular_file())add(e.path(),path_utf8(e.path().lexically_relative(root)));
+    }
+    return rows;
+}
 inline std::string tree_fingerprint(const fs::path&p){return sha(json::canonical(Value(tree_manifest(p))));}
 inline Object legacy_loose_session_fingerprint_record(const LegacyLoosePack&p,const fs::path&mods){
     // A loose legacy pack has no authored stable ID.  Derive session identity
@@ -179,8 +200,8 @@ inline Object legacy_loose_session_fingerprint_record(const LegacyLoosePack&p,co
     std::sort(metaHashes.begin(),metaHashes.end());Array meta;for(auto&h:metaHashes)meta.emplace_back(h);eff["metadata_sha256"]=sha(json::canonical(Value(std::move(meta))));const auto content=sha(json::canonical(Value(eff)));Object row;row["logical_key"]="legacy.loose/"+content;row["active_content_sha256"]=content;row["scope"]="content-addressed legacy loose MissionPack tree + matching MISSION metadata bytes (physical paths excluded)";return row;
 }
 struct BundleFingerprint{Object row;std::string effective;};
-inline BundleFingerprint bundle_fingerprint_record(const Bundle&b,const fs::path&mods){
-    auto manifest=tree_manifest(b.dir);auto local=sha(json::canonical(Value(manifest)));Object eff;eff["bundle_id"]=b.id;eff["version"]=b.version;eff["local_bundle_sha256"]=local;Array deps;
+inline BundleFingerprint bundle_fingerprint_record(const Bundle&b,const fs::path&mods,const SourceHashes*index=nullptr){
+    auto manifest=tree_manifest(b.dir,index);auto local=sha(json::canonical(Value(manifest)));Object eff;eff["bundle_id"]=b.id;eff["version"]=b.version;eff["local_bundle_sha256"]=local;Array deps;
     for(const auto&d:b.dependencies){Object x;x["id"]=d.id;x["path"]=d.path;x["required"]=d.required;auto target=mods/path_from_utf8(d.path);if(!fs::exists(target)){if(d.required)throw std::runtime_error("required MissionBundle global dependency missing: "+d.id+" ("+d.path+")");x["status"]="MISSING";x["effective_sha256"]="";}else{auto got=tree_fingerprint(target);if(!d.sha.empty()&&got!=d.sha)throw std::runtime_error("MissionBundle global dependency hash mismatch: "+d.id);x["status"]="PASS";x["effective_sha256"]=got;}deps.push_back(Value(std::move(x)));}
     eff["global_dependencies"]=std::move(deps);auto effective=sha(json::canonical(Value(eff)));Object row;row["bundle_id"]=b.id;row["version"]=b.version;row["files"]=double(manifest.size());row["local_bundle_sha256"]=local;row["effective_content_sha256"]=effective;row["effective_scope"]="bundle tree + declared global dependency fingerprints";return {std::move(row),std::move(effective)};
 }
@@ -199,12 +220,12 @@ inline std::string authored_session_logical_key(const Bundle&b,const Pack&p){
 // Shared-assets can move physical bundle files to an immutable content store.
 // Session identity must fingerprint their *logical bundle-relative paths* and
 // verified contents, so promotion/GC topology cannot change multiplayer parity.
-inline std::string selected_logical_tree_fingerprint(const Bundle&b,const fs::path&mods,std::string_view relroot){
+inline std::string selected_logical_tree_fingerprint(const Bundle&b,const fs::path&mods,std::string_view relroot,const SourceHashes*index=nullptr){
     const auto rootrel=safe_rel(std::string(relroot));
     const auto root=b.dir/path_from_utf8(rootrel);
     if(!fs::exists(root)||linkish(root)||!within(root,b.dir))
         throw std::runtime_error("MissionBundle selected logical tree root missing/unsafe: "+rootrel);
-    Object files=tree_manifest(root);
+    Object files=tree_manifest(root,index);
     const auto mp=b.dir/".edf6ml-shared-assets.json";
     if(!fs::exists(mp))return sha(json::canonical(Value(files)));
     if(!fs::is_regular_file(mp)||linkish(mp)||!within(mp,b.dir))
@@ -237,7 +258,7 @@ inline std::string selected_logical_tree_fingerprint(const Bundle&b,const fs::pa
         const auto target=store/path_from_utf8(object);
         if(!fs::is_regular_file(target)||linkish(target)||!within(target,store)||fs::file_size(target)!=n)
             throw std::runtime_error("MissionBundle shared object missing/unsafe");
-        if(sha_bytes(read_bytes(target))!=h)
+        if(source_sha(target,index)!=h)
             throw std::runtime_error("MissionBundle shared object content SHA mismatch");
         Object row;row["bytes"]=double(n);row["sha256"]=h;
         if(!folded.insert(fold(tail)).second){
@@ -251,7 +272,7 @@ inline std::string selected_logical_tree_fingerprint(const Bundle&b,const fs::pa
 // E6MS requires a slot-independent digest of the effective *selected pack*.
 // Do not hash the allocation slot, generated paths or the enclosing bundle's
 // unrelated sibling packs. A missing optional dependency is part of the digest.
-inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const fs::path&mods){
+inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const fs::path&mods,const SourceHashes*index=nullptr){
     const auto packroot=b.dir/path_from_utf8(p.root);
     if(!fs::is_directory(packroot)||linkish(packroot)||!within(packroot,b.dir))
         throw std::runtime_error("MissionBundle session pack root missing/unsafe: "+p.id);
@@ -260,7 +281,7 @@ inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const 
     effective["bundle_id"]=b.id;
     effective["bundle_version"]=b.version;
     effective["pack_id"]=p.id;
-    effective["pack_tree_sha256"]=selected_logical_tree_fingerprint(b,mods,p.root);
+    effective["pack_tree_sha256"]=selected_logical_tree_fingerprint(b,mods,p.root,index);
     // The tree pins the bytes. Bind the manifest's selectors as well so two
     // manifests cannot select different files or modes from the same tree.
     if(!p.mode.path.empty()){
@@ -291,7 +312,7 @@ inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const 
         const auto root=b.dir/path_from_utf8(b.override_rel);
         if(!fs::exists(root)||linkish(root)||!within(root,b.dir))
             throw std::runtime_error("MissionBundle shared override missing/unsafe: "+b.id);
-        effective["bundle_override_sha256"]=selected_logical_tree_fingerprint(b,mods,b.override_rel);
+        effective["bundle_override_sha256"]=selected_logical_tree_fingerprint(b,mods,b.override_rel,index);
     }
     Array embedded;
     for(const auto&ep:b.embedded_packages){
@@ -299,7 +320,7 @@ inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const 
         if(!fs::is_directory(path)||linkish(path)||!within(path,b.dir))
             throw std::runtime_error("MissionBundle embedded shared package missing/unsafe: "+ep.id);
         Object item;item["id"]=ep.id;item["required"]=ep.required;
-        item["tree_sha256"]=selected_logical_tree_fingerprint(b,mods,ep.path);
+        item["tree_sha256"]=selected_logical_tree_fingerprint(b,mods,ep.path,index);
         embedded.emplace_back(Value(std::move(item)));
     }
     effective["embedded_packages"]=std::move(embedded);
@@ -630,7 +651,75 @@ inline std::vector<std::uint8_t> authored_template_resource(const fs::path&game,
     if(uses_vanilla_parity_template(p))return vanilla::read_cached(game,mods,"MISSION/"+name);
     auto q=ci_file(mods/"MISSION",name);if(q.empty())throw std::runtime_error("donor mission metadata missing: "+name);return read_bytes(q);
 }
-inline void build_pack_view(const fs::path&game,const fs::path&mods,publish::Transaction&tx,Allocation&a,const std::vector<AuthoredMission>&ms,std::map<std::string,FileRoute>&routes,const std::map<std::string,SharedRef>&shared){int source=effective_mode_source(*a.p,a.slot);if(source<0)throw std::runtime_error("authored pack requires mode_config source_slot or mode_template");auto view="PackViews/MP"+two(a.slot)+"_"+a.b->id+"_"+a.p->id;a.view_rel=view;auto stage=tx.path(view);fs::create_directories(stage);for(auto mode:{"OFFLINE","ONLINE"}){auto stem=authored_template_stem(*a.p,source);auto ln=stem+"."+mode+".LIST.SGO";auto ld=dsgo::to_json(dsgo::decode(authored_template_resource(game,mods,*a.p,ln)));auto*tv=table(ld);if(!tv)throw std::runtime_error("donor LIST table missing");auto&rows=tv->array();const auto donorRowCount=rows.size();int di=donor(rows);Array nr;for(size_t i=0;i<ms.size();++i){auto row=rows[size_t(di)];auto*rv=row.get("value");auto&v=rv->array();setnum(v[0],double(i));setstr(v[1],"./Mods/.edf6ml/shadow/"+view+"/MISSION/MissionPack"+two(a.slot)+"/"+ms[i].id);if(ms[i].thumbnail)setstr(v[2],thumbnail_display_key(*a.b,*a.p,ms[i].id));auto*p3=v[3].get("value");if(!p3||!p3->is_array()||p3->array().size()!=1)throw std::runtime_error("LIST donor field3 bad");setnum(p3->array()[0],double(i+1));setnum(v[4],double(i));setnum(v[5],0);setnum(v[6],0);setnum(v[7],0);setnum(v[9],ms.size()<=1?0.0:double(i)/double(ms.size()-1));setnum(v[10],8);nr.push_back(std::move(row));}tv->array()=std::move(nr);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".LIST.SGO"),dsgo::encode(dsgo::from_json(ld)));for(auto loc:{"EN","JA","KR","CN","SC"}){auto tn=stem+"."+mode+".TXT."+loc+".SGO";auto td=sgo::to_json(sgo::decode(authored_template_resource(game,mods,*a.p,tn)));auto*tt=table(td);if(!tt||tt->array().size()!=donorRowCount)throw std::runtime_error("donor TXT table mismatch");Array tr;for(size_t i=0;i<ms.size();++i){auto row=tt->array()[size_t(di)];auto*rv=row.get("value");if(!rv||!rv->is_array()||rv->array().size()!=2)throw std::runtime_error("TXT donor row bad");const MissionText*lt=nullptr;if(auto it=ms[i].localized.find(loc);it!=ms[i].localized.end())lt=&it->second;setstr(rv->array()[0],lt&&!lt->title.empty()?lt->title:ms[i].title);setstr(rv->array()[1],lt&&!lt->desc.empty()?lt->desc:ms[i].desc);tr.push_back(std::move(row));}tt->array()=std::move(tr);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".TXT."+loc+".SGO"),sgo::encode(sgo::from_json(td)));}auto imageName=stem+"."+mode+".IMAGE.RAB";auto image=authored_template_resource(game,mods,*a.p,imageName);const auto claims=thumbnail_claims(*a.b,*a.p,ms);if(!claims.empty())image=add_thumbnail_entries(image,claims,imageName);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".IMAGE.RAB"),image);}
+// Cache only generated LIST/TXT/IMAGE files. Never trust cached paths or reuse
+// payloads, routes, plugin decisions, slot allocations or session identities.
+inline std::string metadata_key(const Allocation&a,const std::vector<AuthoredMission>&ms,
+                                const std::string&archive){
+    Array missions;
+    for(const auto&m:ms){
+        Object localized;
+        for(const auto&[lang,text]:m.localized)localized[lang]=Array{text.title,text.desc};
+        missions.emplace_back(Array{m.id,m.title,m.desc,Value(std::move(localized)),
+                                    m.thumbnail?m.thumbnail->sha256:std::string{}});
+    }
+    return sha(json::canonical(Value(Array{"EDF6ML_PACK_METADATA_V1",archive,a.b->id,a.p->id,
+                                           double(a.slot),a.p->mode_template,Value(std::move(missions))})));
+}
+inline std::vector<std::string> metadata_names(int slot){
+    std::vector<std::string> names;
+    for(auto mode:{"OFFLINE","ONLINE"}){
+        auto prefix="MISSIONLIST_MISSIONPACK"+two(slot)+"."+mode+".";
+        for(auto tail:{"LIST.SGO","TXT.EN.SGO","TXT.JA.SGO","TXT.KR.SGO",
+                       "TXT.CN.SGO","TXT.SC.SGO","IMAGE.RAB"})
+            names.push_back(prefix+tail);
+    }
+    return names;
+}
+inline std::string metadata_digest(const fs::path&dir,int slot){
+    std::string hashes;
+    for(const auto&name:metadata_names(slot))hashes+=snapshot::file_sha(dir/name);
+    return sha(hashes);
+}
+inline bool reuse_metadata(const publish::Transaction&tx,const Allocation&a,const std::string&key){
+    const auto live=tx.live/a.view_rel,src=live/"MISSION",dst=a.provider/"MISSION";
+    const auto marker=live/"PACK_METADATA_V1";
+    try{
+        if(!fs::is_regular_file(marker)||linkish(tx.live)||linkish(live.parent_path())||
+           linkish(live)||linkish(src)||linkish(marker)||fs::file_size(marker)!=130)return false;
+        const auto bytes=read_bytes(marker);
+        const std::string record(bytes.begin(),bytes.end());
+        if(!record.starts_with(key+"\n"))return false;
+        fs::create_directories(dst);
+        for(const auto&name:metadata_names(a.slot)){
+            if(!fs::is_regular_file(src/name)||linkish(src/name))return false;
+            publish::stage_immutable(src/name,dst/name);
+        }
+        // Verify staged bytes even when the file system supports hard links.
+        if(record!=key+"\n"+metadata_digest(dst,a.slot)+"\n")return false;
+        publish::write_file(a.provider/"PACK_METADATA_V1",record);
+        return true;
+    }catch(const std::runtime_error&){return false;}
+}
+inline void build_pack_view(const fs::path&game,const fs::path&mods,publish::Transaction&tx,Allocation&a,const std::vector<AuthoredMission>&ms,std::map<std::string,FileRoute>&routes,const std::map<std::string,SharedRef>&shared,Result*stats=nullptr){
+    int source=effective_mode_source(*a.p,a.slot);
+    if(source<0)throw std::runtime_error("authored pack requires mode_config source_slot or mode_template");
+    auto view="PackViews/MP"+two(a.slot)+"_"+a.b->id+"_"+a.p->id;
+    a.view_rel=view;
+    auto stage=tx.path(view);
+    a.provider=stage;
+    fs::create_directories(stage);
+    // Loose mode_config donors can change independently of the archives.
+    const auto key=uses_vanilla_parity_template(*a.p)?metadata_key(a,ms,vanilla::archive_identity(game)):std::string{};
+    if(!key.empty()&&reuse_metadata(tx,a,key)){
+        if(stats)++stats->metadata_hits;
+    }else{
+        if(stats)++stats->metadata_misses;
+        // A failed copy/check may have left partial files in the new stage.
+        if(fs::exists(stage/"MISSION"))publish::remove_tree(stage/"MISSION");
+        for(auto mode:{"OFFLINE","ONLINE"}){auto stem=authored_template_stem(*a.p,source);auto ln=stem+"."+mode+".LIST.SGO";auto ld=dsgo::to_json(dsgo::decode(authored_template_resource(game,mods,*a.p,ln)));auto*tv=table(ld);if(!tv)throw std::runtime_error("donor LIST table missing");auto&rows=tv->array();const auto donorRowCount=rows.size();int di=donor(rows);Array nr;for(size_t i=0;i<ms.size();++i){auto row=rows[size_t(di)];auto*rv=row.get("value");auto&v=rv->array();setnum(v[0],double(i));setstr(v[1],"./Mods/.edf6ml/shadow/"+view+"/MISSION/MissionPack"+two(a.slot)+"/"+ms[i].id);if(ms[i].thumbnail)setstr(v[2],thumbnail_display_key(*a.b,*a.p,ms[i].id));auto*p3=v[3].get("value");if(!p3||!p3->is_array()||p3->array().size()!=1)throw std::runtime_error("LIST donor field3 bad");setnum(p3->array()[0],double(i+1));setnum(v[4],double(i));setnum(v[5],0);setnum(v[6],0);setnum(v[7],0);setnum(v[9],ms.size()<=1?0.0:double(i)/double(ms.size()-1));setnum(v[10],8);nr.push_back(std::move(row));}tv->array()=std::move(nr);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".LIST.SGO"),dsgo::encode(dsgo::from_json(ld)));for(auto loc:{"EN","JA","KR","CN","SC"}){auto tn=stem+"."+mode+".TXT."+loc+".SGO";auto td=sgo::to_json(sgo::decode(authored_template_resource(game,mods,*a.p,tn)));auto*tt=table(td);if(!tt||tt->array().size()!=donorRowCount)throw std::runtime_error("donor TXT table mismatch");Array tr;for(size_t i=0;i<ms.size();++i){auto row=tt->array()[size_t(di)];auto*rv=row.get("value");if(!rv||!rv->is_array()||rv->array().size()!=2)throw std::runtime_error("TXT donor row bad");const MissionText*lt=nullptr;if(auto it=ms[i].localized.find(loc);it!=ms[i].localized.end())lt=&it->second;setstr(rv->array()[0],lt&&!lt->title.empty()?lt->title:ms[i].title);setstr(rv->array()[1],lt&&!lt->desc.empty()?lt->desc:ms[i].desc);tr.push_back(std::move(row));}tt->array()=std::move(tr);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".TXT."+loc+".SGO"),sgo::encode(sgo::from_json(td)));}auto imageName=stem+"."+mode+".IMAGE.RAB";auto image=authored_template_resource(game,mods,*a.p,imageName);const auto claims=thumbnail_claims(*a.b,*a.p,ms);if(!claims.empty())image=add_thumbnail_entries(image,claims,imageName);publish::write_file(stage/"MISSION"/("MISSIONLIST_MISSIONPACK"+two(a.slot)+"."+mode+".IMAGE.RAB"),image);}
+        if(!key.empty())publish::write_file(stage/"PACK_METADATA_V1",key+"\n"+metadata_digest(stage/"MISSION",a.slot)+"\n");
+    }
+
  for(auto&m:ms){auto q=stage/"MISSION"/("MissionPack"+two(a.slot))/m.id;fs::create_directories(q);fs::copy_file(m.dir/"MISSION.AC",q/"MISSION.AC",fs::copy_options::overwrite_existing);fs::copy_file(m.dir/"MISSION.RMPA",q/"MISSION.RMPA",fs::copy_options::overwrite_existing);const bool beforeBvm=fs::is_regular_file(m.dir/"BEFORE.BVM"),beforeRmpa=fs::is_regular_file(m.dir/"BEFORE.RMPA");if(beforeBvm!=beforeRmpa)throw std::runtime_error("authored mission BEFORE payload pair incomplete while staging: "+m.id);if(beforeBvm){fs::copy_file(m.dir/"BEFORE.BVM",q/"BEFORE.BVM",fs::copy_options::overwrite_existing);fs::copy_file(m.dir/"BEFORE.RMPA",q/"BEFORE.RMPA",fs::copy_options::overwrite_existing);}}auto over=a.b->dir/path_from_utf8(a.p->root)/"override";auto overRel=a.p->root+"/override";route_override_tree(a,over,overRel,routes,shared);a.provider=stage;}
 inline void build_pack_view(const fs::path&mods,publish::Transaction&tx,Allocation&a,const std::vector<AuthoredMission>&ms,std::map<std::string,FileRoute>&routes,const std::map<std::string,SharedRef>&shared){build_pack_view(mods.parent_path(),mods,tx,a,ms,routes,shared);}
 
@@ -718,12 +807,13 @@ inline std::vector<HakkenAllocatedPack> prepare_hakken_modes(const fs::path&game
         const auto key="hakken-import/"+pack.pack_id;int slot=-1;std::string mst;auto existing=logical.find(key);if(existing!=logical.end()){if(!existing->second.is_object())throw std::runtime_error("bad HAKKEN migration registry row: "+key);slot=registry_slot(*existing->second.get("slot"),key+".slot");mst=existing->second.string_or("hakken_mst");occupied.insert(slot);}else{auto li=ledger.find(fold(pack.id));if(li!=ledger.end()){slot=li->second.number;mst=li->second.mst;if(occupied.count(slot))throw std::runtime_error("HAKKEN pack ledger slot "+std::to_string(slot)+" for "+pack.id+" collides with an existing MissionBundle/legacy allocation");}else if(embeddedSlot>=3&&embeddedSlot<=99&&!occupied.count(embeddedSlot))slot=embeddedSlot;else{for(int q=3;q<=99;++q)if(!occupied.count(q)){slot=q;break;}if(slot<0)throw std::runtime_error("no MissionPack slot available for HAKKEN pack: "+pack.id);}occupied.insert(slot);}if(mst.empty())mst=!embeddedMst.empty()?embeddedMst:pack.id+".MST";Object rr;rr["bundle_id"]="hakken-import";rr["pack_id"]=pack.pack_id;rr["slot"]=double(slot);rr["slot_parity"]=(slot&1)?"odd":"even";rr["active_last_plan"]=true;rr["hakken_id"]=pack.id;rr["hakken_mst"]=mst;if(existing!=logical.end()&&existing->second.is_object())if(auto*r=existing->second.get("retired_slots"))rr["retired_slots"]=*r;logical[key]=std::move(rr);a.slot=slot;a.mst=mst;
         std::string content="HAKKEN_MODE_PACK_V1\n"+pack.id+"\n";for(std::size_t i=0;i<pack.variants.size();++i){const auto&v=pack.variants[i];auto row=std::move(typed[i]);auto&f=hakken::ptr_array(row,pack.id+" ModeListRef");hakken::set_node_string(f[5],mst,pack.id+" ModeListRef[5]");auto&paths=hakken::ptr_array(f[6],pack.id+" ModeListRef[6]");if(paths.size()<3)throw std::runtime_error(pack.id+": ModeListRef field 6 needs list/text/image children");auto filename=path_utf8(v.file.filename());hakken::set_node_string(paths[0],"app:/Mission/"+filename,pack.id+" ModeListRef[6][0]");auto modeLc=v.online?"online":"offline";auto txtName=pack.id+"."+modeLc+".txt.EN.sgo";auto txt=find_ci_file(missionRoot,txtName);if(!txt.empty()){hakken::set_node_string(paths[1],"app:/Mission/"+pack.id+"."+modeLc+".txt.%LOCALE%.sgo",pack.id+" ModeListRef[6][1]");a.deps.push_back("MISSION/"+path_utf8(txt.filename()));content+=package::sha_file(txt);}auto imgName=pack.id+"."+modeLc+".image.rab";auto img=find_ci_file(missionRoot,imgName);if(!img.empty()){hakken::set_node_string(paths[2],"app:/Mission/"+path_utf8(img.filename()),pack.id+" ModeListRef[6][2]");a.deps.push_back("MISSION/"+path_utf8(img.filename()));content+=package::sha_file(img);}hakken::set_node_int(f[8],v.online?1:0,pack.id+" ModeListRef[8]");hakken::set_node_int(f[9],slot,pack.id+" ModeListRef[9]");hakken::set_node_int(f[10],v.online?1:0,pack.id+" ModeListRef[10]");a.rows.push_back(std::move(row));a.deps.push_back(v.rel);content+=v.sha;}std::sort(a.deps.begin(),a.deps.end());a.deps.erase(std::unique(a.deps.begin(),a.deps.end()),a.deps.end());a.content_sha=sha(content);out.push_back(std::move(a));}return out;}
 
-inline Result prepare(const fs::path&mods,publish::Transaction&tx){
+inline Result prepare(const fs::path&mods,publish::Transaction&tx,const SourceHashes*index=nullptr,
+                      std::optional<std::vector<Bundle>> discovered=std::nullopt){
     const auto game=mods.parent_path();
-    Result r;auto bs=discover(mods);auto hakkenPacks=hakken::discover_modes(mods);r.legacy_loose=discover_legacy_loose(mods);auto reg=load_registry(mods);migrate_known_legacy_compat_rows(reg,r.legacy_loose);
+    Result r;auto bs=discovered?std::move(*discovered):discover(mods);auto hakkenPacks=hakken::discover_modes(mods);r.legacy_loose=discover_legacy_loose(mods);auto reg=load_registry(mods);migrate_known_legacy_compat_rows(reg,r.legacy_loose);
     std::set<int> legacySlots;for(const auto&p:r.legacy_loose)legacySlots.insert(p.slot);auto historicalSlots=reconcile_slot_history(mods,reg,r.legacy_loose);legacySlots.insert(historicalSlots.begin(),historicalSlots.end());r.allocations=allocate(bs,reg,legacySlots);auto hakkenAllocated=prepare_hakken_modes(game,mods,reg,hakkenPacks);r.hakken_loose=hakkenAllocated.size();
     std::string identity=json::canonical(Value(reg));std::set<std::string> depPaths;Array activeBundles;
-    for(auto&b:bs){for(const auto&plugin:b.runtime_plugins)r.runtime_plugins.push_back(plugin);auto fp=bundle_fingerprint_record(b,mods);identity+=b.id+"@"+b.version+"="+fp.effective;r.bundle_fingerprints.emplace_back(Value(fp.row));Object brief;brief["id"]=b.id;brief["version"]=b.version;brief["effective"]=fp.effective;activeBundles.emplace_back(Value(std::move(brief)));for(const auto&d:b.dependencies)depPaths.insert(d.path);}
+    for(auto&b:bs){for(const auto&plugin:b.runtime_plugins)r.runtime_plugins.push_back(plugin);auto fp=bundle_fingerprint_record(b,mods,index);identity+=b.id+"@"+b.version+"="+fp.effective;r.bundle_fingerprints.emplace_back(Value(fp.row));Object brief;brief["id"]=b.id;brief["version"]=b.version;brief["effective"]=fp.effective;activeBundles.emplace_back(Value(std::move(brief)));for(const auto&d:b.dependencies)depPaths.insert(d.path);}
     if(!r.legacy_loose.empty()){
         std::string legacyIdentity="legacy.loose";Object fp;fp["bundle_id"]="legacy.loose";fp["version"]="direct-v1";fp["files"]=0.0;
         for(const auto&p:r.legacy_loose){auto sc=legacy_loose_session_fingerprint_record(p,mods);legacyIdentity+=";"+two(p.slot)+"="+sc.at("active_content_sha256").str();depPaths.insert(p.rel);for(const auto&m:p.metadata_rel)depPaths.insert(m);Object ai;ai["logical_key"]="legacy.loose/mp"+two(p.slot);ai["physical_slot"]=double(p.slot);r.allocation_identities.emplace_back(Value(std::move(ai)));sc["physical_slot"]=double(p.slot);r.session_content.emplace_back(Value(std::move(sc)));}
@@ -735,13 +825,13 @@ inline Result prepare(const fs::path&mods,publish::Transaction&tx){
         const auto eff=sha(hidentity);fp["local_bundle_sha256"]=eff;fp["effective_content_sha256"]=eff;fp["effective_scope"]="HAKKEN loose mission list refs + companion metadata";r.bundle_fingerprints.emplace_back(Value(fp));Object brief;brief["id"]="hakken-import";brief["version"]="ewc-empc-v1";brief["effective"]=eff;activeBundles.emplace_back(Value(std::move(brief)));identity+=hidentity;
     }
     r.dependency_paths.assign(depPaths.begin(),depPaths.end());
-    for(auto&a:r.allocations){identity+=a.b->id+"/"+a.p->id+":"+std::to_string(a.slot);Object ai;ai["logical_key"]=a.b->id+"/"+a.p->id;ai["physical_slot"]=double(a.slot);r.allocation_identities.emplace_back(Value(std::move(ai)));auto sc=pack_session_fingerprint_record(*a.b,*a.p,mods);sc["physical_slot"]=double(a.slot);r.session_content.emplace_back(Value(std::move(sc)));}
+    for(auto&a:r.allocations){identity+=a.b->id+"/"+a.p->id+":"+std::to_string(a.slot);Object ai;ai["logical_key"]=a.b->id+"/"+a.p->id;ai["physical_slot"]=double(a.slot);r.allocation_identities.emplace_back(Value(std::move(ai)));auto sc=pack_session_fingerprint_record(*a.b,*a.p,mods,index);sc["physical_slot"]=double(a.slot);r.session_content.emplace_back(Value(std::move(sc)));}
     Object bundleSet;bundleSet["bundles"]=std::move(activeBundles);Array allocSorted=r.allocation_identities;std::sort(allocSorted.begin(),allocSorted.end(),[](const Value&a,const Value&b){return a.string_or("logical_key")<b.string_or("logical_key");});Array allocForHash;for(const auto&v:allocSorted){Object x;x["logical_key"]=v.string_or("logical_key");x["slot"]=v.num_or("physical_slot",-1);allocForHash.emplace_back(Value(std::move(x)));}bundleSet["allocations"]=std::move(allocForHash);r.bundle_set_sha256=sha(json::canonical(Value(std::move(bundleSet))));r.generation=sha(identity).substr(0,32);
     r.active_map="#slot\tbundle_folder\tpack_root\tbundle_id\tpack_id\n#generation\t"+r.generation+"\n";r.provider_map="EDF6ML_MISSION_PROVIDER_MAP_V1\n#slot\tpack_root\tbundle_root\n";r.entitlement_policy="EDF6ML_MISSION_ENTITLEMENT_POLICY_V1\n#generation\t"+r.generation+"\n#slot\tpolicy\n";
     for(const auto&p:r.legacy_loose){r.active_map+=two(p.slot)+"\tMISSION\tMissionPack"+two(p.slot)+"\tlegacy.loose\tmp"+two(p.slot)+"\n";r.provider_map+=two(p.slot)+"\t./Mods\t-\n";r.entitlement_policy+=two(p.slot)+"\t"+std::string(kEntitlementLegacyParity)+"\n";}
     for(const auto&a:hakkenAllocated){r.active_map+=two(a.slot)+"\tMISSION\t"+a.pack->id+"\thakken-import\t"+a.pack->pack_id+"\n";r.provider_map+=two(a.slot)+"\t./Mods\t-\n";r.entitlement_policy+=two(a.slot)+"\t"+std::string(kEntitlementLegacyParity)+"\n";}
     std::string contentGen=sha(identity+"/mode").substr(0,24);r.mode_list="#format\tmppp-mode-config-list-v1\n#generation\t"+r.generation+"\n#content_generation\t"+contentGen+"\n#slot\tbundle_id\tpack_id\tapp_path\tsha256\n";bool anyMode=false,anyBundleMode=false,allMode=true;Array compositeModeRows;std::map<std::string,FileRoute> fileRoutes;std::map<std::string,std::map<std::string,SharedRef>> sharedByBundle;for(const auto&b:bs)sharedByBundle.emplace(b.id,shared_refs(mods,b));
-    for(auto&a:r.allocations){auto packroot=a.b->dir/path_from_utf8(a.p->root);std::vector<AuthoredMission> ms;if(!a.p->legacy.enabled)ms=authored_of(*a.b,*a.p,packroot);auto&shared=sharedByBundle.at(a.b->id);std::string packProvider="-";if(a.p->legacy.enabled){build_legacy_import_view(tx,a,fileRoutes,shared);packProvider="./Mods/.edf6ml/shadow/"+a.view_rel;}else if(!ms.empty()){a.authored=true;build_pack_view(game,mods,tx,a,ms,fileRoutes,shared);for(auto&c:thumbnail_claims(*a.b,*a.p,ms))r.thumbnails.push_back(std::move(c));packProvider="./Mods/.edf6ml/shadow/"+a.view_rel;}else if(fs::is_directory(packroot/"override")){packProvider="./Mods/MissionBundles/"+a.b->folder+"/"+a.p->root+"/override";add_shared_routes_for_root(fileRoutes,a.slot,'P',a.p->root+"/override",shared);}std::string bundleProvider="-";if(!a.b->override_rel.empty()){bundleProvider="./Mods/MissionBundles/"+a.b->folder+"/"+a.b->override_rel;add_shared_routes_for_root(fileRoutes,a.slot,'B',a.b->override_rel,shared);}r.active_map+=two(a.slot)+"\t"+a.b->folder+"\t"+a.p->root+"\t"+a.b->id+"\t"+a.p->id+"\n";r.provider_map+=two(a.slot)+"\t"+packProvider+"\t"+bundleProvider+"\n";r.entitlement_policy+=two(a.slot)+"\t"+std::string(entitlement_policy_for_pack(*a.p))+"\n";if(!has_mode_source(*a.p)){allMode=false;continue;}anyMode=true;anyBundleMode=true;const int source=effective_mode_source(*a.p,a.slot);std::vector<std::uint8_t> cfgSource;if(uses_vanilla_parity_template(*a.p))cfgSource=vanilla::read_cached(game,mods,"DefaultPackage/CONFIG.SGO");else cfgSource=read_bytes(packroot/path_from_utf8(a.p->mode.path));auto cfg=mode_config_bytes(cfgSource,source,a.slot,a.p->legacy.enabled?&a.p->legacy:nullptr,uses_vanilla_parity_template(*a.p),a.p->limits?&*a.p->limits:nullptr);auto cfgDoc=sgo::to_json(sgo::decode(cfg));
+    for(auto&a:r.allocations){auto packroot=a.b->dir/path_from_utf8(a.p->root);std::vector<AuthoredMission> ms;if(!a.p->legacy.enabled)ms=authored_of(*a.b,*a.p,packroot);auto&shared=sharedByBundle.at(a.b->id);std::string packProvider="-";if(a.p->legacy.enabled){build_legacy_import_view(tx,a,fileRoutes,shared);packProvider="./Mods/.edf6ml/shadow/"+a.view_rel;}else if(!ms.empty()){a.authored=true;build_pack_view(game,mods,tx,a,ms,fileRoutes,shared,&r);for(auto&c:thumbnail_claims(*a.b,*a.p,ms))r.thumbnails.push_back(std::move(c));packProvider="./Mods/.edf6ml/shadow/"+a.view_rel;}else if(fs::is_directory(packroot/"override")){packProvider="./Mods/MissionBundles/"+a.b->folder+"/"+a.p->root+"/override";add_shared_routes_for_root(fileRoutes,a.slot,'P',a.p->root+"/override",shared);}std::string bundleProvider="-";if(!a.b->override_rel.empty()){bundleProvider="./Mods/MissionBundles/"+a.b->folder+"/"+a.b->override_rel;add_shared_routes_for_root(fileRoutes,a.slot,'B',a.b->override_rel,shared);}r.active_map+=two(a.slot)+"\t"+a.b->folder+"\t"+a.p->root+"\t"+a.b->id+"\t"+a.p->id+"\n";r.provider_map+=two(a.slot)+"\t"+packProvider+"\t"+bundleProvider+"\n";r.entitlement_policy+=two(a.slot)+"\t"+std::string(entitlement_policy_for_pack(*a.p))+"\n";if(!has_mode_source(*a.p)){allMode=false;continue;}anyMode=true;anyBundleMode=true;const int source=effective_mode_source(*a.p,a.slot);std::vector<std::uint8_t> cfgSource;if(uses_vanilla_parity_template(*a.p))cfgSource=vanilla::read_cached(game,mods,"DefaultPackage/CONFIG.SGO");else cfgSource=read_bytes(packroot/path_from_utf8(a.p->mode.path));auto cfg=mode_config_bytes(cfgSource,source,a.slot,a.p->legacy.enabled?&a.p->legacy:nullptr,uses_vanilla_parity_template(*a.p),a.p->limits?&*a.p->limits:nullptr);auto cfgDoc=sgo::to_json(sgo::decode(cfg));
         const auto*vars=cfgDoc.get("variables");
         if(!vars||!vars->is_array()||vars->array().empty())throw std::runtime_error("composite mode CONFIG lacks variables");
         const auto*rows=vars->array()[0].get("value");

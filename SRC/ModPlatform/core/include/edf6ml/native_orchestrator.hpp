@@ -176,7 +176,7 @@ inline void recover_prepared_publish(const fs::path&mods){
     publish::Transaction::recover_only(mods);
 }
 
-inline bool fast_fresh(const fs::path&game,const fs::path&mods,std::string*why=nullptr){
+inline bool fast_fresh(const fs::path&game,const fs::path&mods,std::string*why=nullptr,usn::Index* index=nullptr){
     const auto shadow=mods/".edf6ml"/"shadow";
     if(!starts_with_line(read_text(shadow/"CORE_GENERATION_SCHEMA"),kGenerationSchema)){if(why)*why="core-generation-schema";return false;}
     if(trim_line(read_text(shadow/"VANILLA_ARCHIVE_IDENTITY.txt"))!=vanilla::archive_identity(game)){if(why)*why="vanilla-archive-identity";return false;}
@@ -184,7 +184,7 @@ inline bool fast_fresh(const fs::path&game,const fs::path&mods,std::string*why=n
     if(binding.empty()||read_text(shadow/kPreparedStateBinding)!=binding){if(why)*why="prepared-state-binding-drift";return false;}
     if(!published_state_fresh(mods,why))return false;
     if(!generated_exec_scope_fresh(shadow,why))return false;
-    return snapshot::check_file(mods,shadow/"SOURCE_SNAPSHOT.tsv",why);
+    return snapshot::check_file(mods,shadow/"SOURCE_SNAPSHOT.tsv",why,index);
 }
 inline bool fast_fresh(const fs::path&mods,std::string*why=nullptr){return fast_fresh(mods.parent_path(),mods,why);}
 inline void record_fast_check(const fs::path&mods,bool hit,std::string_view why) noexcept {
@@ -281,29 +281,97 @@ inline PlanText scoped_patch_sources_v3(const package::Catalog&cat,const mission
 }
 inline std::string resource_map(const std::vector<plan::Route>&routes,const std::vector<plan::Generated>&generated,const fs::path&mods){std::vector<std::pair<std::string,std::string>> rows;rows.reserve(routes.size()+generated.size());for(const auto&r:routes)rows.emplace_back(r.logical,utf8(fs::absolute(r.source)));for(const auto&g:generated)rows.emplace_back(g.logical,utf8(fs::absolute(mods/".edf6ml"/"shadow"/fs::path(g.logical))));std::sort(rows.begin(),rows.end(),[](const auto&a,const auto&b){return package::fold(a.first)<package::fold(b.first);});for(std::size_t i=1;i<rows.size();++i)if(package::fold(rows[i-1].first)==package::fold(rows[i].first))throw std::runtime_error("duplicate final resource route: "+rows[i].first);std::string o="EDF6ML_RESOURCE_MAP_V1\n";for(const auto&[logical,target]:rows)o+=hex(logical)+"\t"+hex(target)+"\n";o+="EOF\n";return o;}
 
+// Read back by the runtime for the log; also shows which list key each custom image was given.
+inline std::string mission_thumbnail_report(const std::vector<missionbundle::ThumbnailClaim>&claims){std::string o="EDF6ML_MISSION_THUMBNAILS_V1\n#owner\tlist_key\tentry\tsha256\n";for(const auto&c:claims)o+=c.owner+"\t"+c.key+"\t"+c.entry+"\t"+c.sha256+"\n";return o+"EOF\n";}
+
+// Only reuse the base-game/loose layer. Package-provided and merged RABs
+// always pass through the provider plan, including changes to their precedence.
+struct ThumbnailCache {
+    publish::Transaction& tx;
+    std::function<std::string(std::string_view)> baselineToken;
+    std::map<std::string,std::string> pending;
+    std::size_t hits{};
+
+    bool restore(const std::string&logical,const std::string&claimsDigest){
+        const auto key=package::sha_bytes("EDF6ML_THUMBNAIL_CACHE_V1\n"+logical+"\n"+
+                                          baselineToken(logical)+"\n"+claimsDigest);
+        const auto marker=logical+".cache-v1";
+        const auto live=tx.live/logical,meta=tx.live/marker,dest=tx.path(logical);
+        pending[logical]=key;
+        if(!fs::is_regular_file(meta)||!fs::is_regular_file(live)||
+           missionbundle::linkish(tx.live)||missionbundle::linkish(live.parent_path())||
+           missionbundle::linkish(meta)||missionbundle::linkish(live)||fs::file_size(meta)!=130)return false;
+        const auto record=read_text(meta);
+        if(!record.starts_with(key+"\n"))return false;
+        fs::create_directories(dest.parent_path());
+        publish::stage_immutable(live,dest);
+        if(record!=key+"\n"+snapshot::file_sha(dest)+"\n"){
+            fs::remove(dest);
+            return false;
+        }
+        publish::write_file(tx.path(marker),record);
+        pending.erase(logical);
+        ++hits;
+        return true;
+    }
+    void record_generated(const std::string&logical){
+        if(auto it=pending.find(logical);it!=pending.end())
+            publish::write_file(tx.path(logical+".cache-v1"),it->second+"\n"+snapshot::file_sha(tx.path(logical))+"\n");
+    }
+};
 // Adds MissionBundle thumbnail entries on top of whatever the provider plan chose for the base
 // mission-list IMAGE.RAB files (vanilla, a loose replacement, or a merged RAB), so other mods'
 // changes to those archives are kept. The result is always published as a generated resource.
-template<class Reader>inline void apply_mission_thumbnails(plan::Result&planned,const std::vector<missionbundle::ThumbnailClaim>&claims,const Reader&baselineReader){
+template<class Reader>inline void apply_mission_thumbnails(plan::Result&planned,const std::vector<missionbundle::ThumbnailClaim>&claims,const Reader&baselineReader,ThumbnailCache*cache=nullptr){
+    const auto claimsDigest=cache?package::sha_bytes(mission_thumbnail_report(claims)):std::string{};
     for(const char*mode:{"OFFLINE","ONLINE"}){
         const std::string logical=std::string("MISSION/MISSIONLIST.")+mode+".IMAGE.RAB";const auto key=package::fold(logical);
         std::vector<std::uint8_t> base;std::vector<std::string> providers;bool found=false;
         for(auto it=planned.generated.begin();it!=planned.generated.end();++it)if(package::fold(it->logical)==key){base=it->bytes;providers=it->providers;planned.generated.erase(it);found=true;break;}
         if(!found)for(auto it=planned.routes.begin();it!=planned.routes.end();++it)if(package::fold(it->logical)==key){base=read_file_bytes(it->source);providers.push_back(it->provider);planned.routes.erase(it);found=true;break;}
+        if(!found&&cache&&cache->restore(logical,claimsDigest)){
+            // The final map points at the published path, never at the temporary stage.
+            planned.routes.push_back({logical,cache->tx.live/logical,"edf6ml.mission-thumbnails",{}});
+            continue;
+        }
         if(!found)base=baselineReader(logical);
         providers.push_back("edf6ml.mission-thumbnails");
         planned.generated.push_back({logical,missionbundle::add_thumbnail_entries(base,claims,logical),std::move(providers),0,false});
     }
     std::sort(planned.generated.begin(),planned.generated.end(),[](const auto&a,const auto&b){return package::fold(a.logical)<package::fold(b.logical);});
 }
-// Read back by the runtime for the log; also shows which list key each custom image was given.
-inline std::string mission_thumbnail_report(const std::vector<missionbundle::ThumbnailClaim>&claims){std::string o="EDF6ML_MISSION_THUMBNAILS_V1\n#owner\tlist_key\tentry\tsha256\n";for(const auto&c:claims)o+=c.owner+"\t"+c.key+"\t"+c.entry+"\t"+c.sha256+"\n";return o+"EOF\n";}
-struct Output{bool fast_path=false;std::string generation;std::size_t routes=0,generated=0,modules=0,patches=0,mml=0,hakken_weapons=0,mission_packs=0,semantic_cache_hits=0,semantic_cache_misses=0;};
+struct Output{usn::Stats source_hashes{};bool fast_path=false;std::string generation;std::size_t routes=0,generated=0,modules=0,patches=0,mml=0,hakken_weapons=0,mission_packs=0,metadata_hits=0,metadata_misses=0,thumbnail_hits=0,semantic_cache_hits=0,semantic_cache_misses=0;};
 
 inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
     auto game=fs::absolute(gameRoot),mods=game/"Mods";if(!fs::is_directory(game))throw std::runtime_error("game root is not a directory");fs::create_directories(mods/".edf6ml"/"state");hakken::validate_runtime_ownership(mods);
-    progress(cb,coreapi::Stage::FastCheck,0,1,L"Checking mod source freshness");recover_prepared_publish(mods);sharedasset::validate_refs_quick(mods);std::string why;const bool fastFresh=fast_fresh(game,mods,&why);record_fast_check(mods,fastFresh,why);if(fastFresh){progress(cb,coreapi::Stage::Done,1,1,L"Mods unchanged");Output o;o.fast_path=true;o.generation=read_text(mods/".edf6ml"/"shadow"/"GENERATION_COMPLETE_V1");while(!o.generation.empty()&&(o.generation.back()=='\r'||o.generation.back()=='\n'))o.generation.pop_back();return o;}
-    const bool deferSharedMigration=fs::is_regular_file(mods/".edf6ml"/"state"/"QUALIFICATION_NO_SHARED_ASSET_MIGRATION");progress(cb,coreapi::Stage::Scan,0,4,deferSharedMigration?L"Shared asset migration deferred for qualification":L"Reconciling shared MissionBundle assets");auto reconcileBundles=missionbundle::discover(mods);if(!deferSharedMigration)(void)sharedasset::reconcile(mods,reconcileBundles);progress(cb,coreapi::Stage::Scan,1,4,L"Scanning packages and MissionBundles");auto sourceStart=snapshot::collect(mods);for(const auto&rel:sharedasset::live_object_paths(mods))snapshot::append_path(sourceStart,mods,rel);auto catalog=package::discover(mods);progress(cb,coreapi::Stage::Scan,2,4,L"Preparing MissionBundles");publish::Transaction tx(mods);auto mission=missionbundle::prepare(mods,tx);std::optional<vanilla::PresenceIndex> vanillaPresence;auto scopePlan=build_embedded_scope_plan(catalog,[&](std::string_view logical){if(!loose_baseline_path(mods,logical).empty())return std::string("loose-baseline");if(!vanillaPresence)vanillaPresence.emplace(game);return vanillaPresence->contains(logical)?std::string("vanilla-baseline"):std::string{};});scope_embedded_package_resources(catalog,scopePlan.scoped,mission,tx);publish::write_file(tx.path("EMBEDDED_RESOURCE_SCOPE_V1.tsv"),scopePlan.report);auto scopedPatchPlan=scoped_patch_sources_v3(catalog,mission);const auto scopedPatchPlanSha=package::sha_bytes(scopedPatchPlan.text);auto packageState=package::set_state_object(catalog);auto modSet=build_mod_set(catalog,mission,scopePlan.fingerprint,scopedPatchPlanSha);const auto modSetJson=json::canonical(modSet)+"\n";const auto packageStateJson=json::canonical(packageState)+"\n";const auto modSetSha=modSet.string_or("mod_set_sha256");for(const auto&rel:mission.dependency_paths)snapshot::append_path(sourceStart,mods,rel);sourceStart=snapshot::normalize(std::move(sourceStart));
+    progress(cb,coreapi::Stage::FastCheck,0,1,L"Checking mod source freshness");recover_prepared_publish(mods);sharedasset::validate_refs_quick(mods);
+    usn::Index changes(mods);
+    std::string why;const bool fastFresh=fast_fresh(game,mods,&why,&changes);record_fast_check(mods,fastFresh,why);if(fastFresh){changes.finish();progress(cb,coreapi::Stage::Done,1,1,L"Mods unchanged");Output o;o.source_hashes=changes.stats();o.fast_path=true;o.generation=read_text(mods/".edf6ml"/"shadow"/"GENERATION_COMPLETE_V1");while(!o.generation.empty()&&(o.generation.back()=='\r'||o.generation.back()=='\n'))o.generation.pop_back();return o;}
+    const bool deferSharedMigration=fs::is_regular_file(mods/".edf6ml"/"state"/"QUALIFICATION_NO_SHARED_ASSET_MIGRATION");
+    progress(cb,coreapi::Stage::Scan,0,4,L"Scanning packages and MissionBundles");
+    auto sourceStart=snapshot::collect(mods,&changes);
+    auto bundles=missionbundle::discover(mods);
+    if(!deferSharedMigration){
+        progress(cb,coreapi::Stage::Scan,1,4,L"Reconciling shared MissionBundle assets");
+        const snapshot::FileIndex initial(mods,sourceStart);
+        const auto stats=sharedasset::reconcile(mods,bundles,&initial,&changes);
+        // Only a migration changes the physical layout. Never lend pre-migration
+        // hashes to packages or mission identities after moving any input.
+        if(stats.promoted_files||stats.restored_files||stats.manifest_changed){
+            sourceStart=snapshot::collect(mods,&changes);
+            bundles=missionbundle::discover(mods);
+        }
+    }
+    for(const auto&rel:sharedasset::live_object_paths(mods))snapshot::append_path(sourceStart,mods,rel,&changes);
+    const snapshot::FileIndex hashes(mods,sourceStart);
+    auto catalog=package::discover(mods,&hashes);
+    progress(cb,coreapi::Stage::Scan,2,4,L"Preparing MissionBundles");
+    publish::Transaction tx(mods);
+    auto mission=missionbundle::prepare(mods,tx,&hashes,std::move(bundles));
+    std::optional<vanilla::PresenceIndex> vanillaPresence;auto scopePlan=build_embedded_scope_plan(catalog,[&](std::string_view logical){if(!loose_baseline_path(mods,logical).empty())return std::string("loose-baseline");if(!vanillaPresence)vanillaPresence.emplace(game);return vanillaPresence->contains(logical)?std::string("vanilla-baseline"):std::string{};});scope_embedded_package_resources(catalog,scopePlan.scoped,mission,tx);publish::write_file(tx.path("EMBEDDED_RESOURCE_SCOPE_V1.tsv"),scopePlan.report);auto scopedPatchPlan=scoped_patch_sources_v3(catalog,mission);const auto scopedPatchPlanSha=package::sha_bytes(scopedPatchPlan.text);auto packageState=package::set_state_object(catalog);auto modSet=build_mod_set(catalog,mission,scopePlan.fingerprint,scopedPatchPlanSha);const auto modSetJson=json::canonical(modSet)+"\n";const auto packageStateJson=json::canonical(packageState)+"\n";const auto modSetSha=modSet.string_or("mod_set_sha256");for(const auto&rel:mission.dependency_paths)snapshot::append_path(sourceStart,mods,rel,&changes);sourceStart=snapshot::normalize(std::move(sourceStart));
+    if(mission.metadata_hits||mission.metadata_misses)
+        progress(cb,coreapi::Stage::Scan,3,4,L"Mission list cache: "+std::to_wstring(mission.metadata_hits)+
+                 L" reused, "+std::to_wstring(mission.metadata_misses)+L" rebuilt");
     progress(cb,coreapi::Stage::Plan,2,4,L"Planning resource providers");
     // Baseline logical paths are Windows/case-insensitive identities. Keep exactly one
     // representative spelling per folded key so mixed-case provider declarations do
@@ -313,7 +381,7 @@ inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
     auto rememberBaseline=[&](std::string logical,std::string token){
         logical=package::safe_rel(std::move(logical));const auto key=package::fold(logical);
         const auto canonical=remember_baseline_path(baselineConsulted,logical);
-        auto[it,ok]=baselineObserved.emplace(key,std::move(token));if(!ok&&it->second!=token)throw std::runtime_error("legacy/vanilla baseline changed during prepare: "+canonical);
+        auto[it,ok]=baselineObserved.emplace(key,token);if(!ok&&it->second!=token)throw std::runtime_error("legacy/vanilla baseline changed during prepare: "+canonical);
         return it->second;
     };
     auto baselineToken=[&](std::string_view logical){
@@ -345,20 +413,28 @@ inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
     auto hakkenWeapons=hakken::build_weapons(mods,baselineReader);if(hakkenWeapons.active){composedCatalog.active.push_back(hakkenWeapons.synthetic);composedCatalog.packages.push_back(hakkenWeapons.synthetic);composedFingerprint=package::sha_bytes(composedFingerprint+"\nHAKKEN_EWC="+hakkenWeapons.synthetic.fingerprint);}
     composedCatalog.set_fingerprint=composedFingerprint;
     plan::Hooks planHooks;planHooks.vanilla=baselineReader;planHooks.vanilla_token=baselineToken;planHooks.canonical_vanilla=canonicalVanillaReader;planHooks.progress=cb;planHooks.mission_scoped=&scopePlan.scoped;planHooks.weapon_guard_requested=!loose_baseline_path(mods,weaponindex::kTableLogical).empty();for(auto locale:weaponindex::kLocales)if(!loose_baseline_path(mods,weaponindex::text_logical(locale)).empty())planHooks.weapon_guard_requested=true;auto planned=plan::build(composedCatalog,mods,planHooks);
-    if(!mission.thumbnails.empty())apply_mission_thumbnails(planned,mission.thumbnails,baselineReader);
+    ThumbnailCache thumbnailCache{tx,baselineToken,{}};
+    if(!mission.thumbnails.empty())apply_mission_thumbnails(planned,mission.thumbnails,baselineReader,&thumbnailCache);
     for(const auto&[key,rel]:baselineConsulted){
-        (void)key;snapshot::append_path(sourceStart,mods,rel);
+        (void)key;snapshot::append_path(sourceStart,mods,rel,&changes);
     }
     sourceStart=snapshot::normalize(std::move(sourceStart));
-    progress(cb,coreapi::Stage::Encode,3,4,L"Writing generated resources");for(const auto&g:planned.generated)publish::write_file(tx.path(g.logical),g.bytes);
+    progress(cb,coreapi::Stage::Encode,3,4,L"Writing generated resources");for(const auto&g:planned.generated){
+        // A provider cannot overwrite an existing stage file through an immutable link.
+        const auto dest=tx.path(g.logical);
+        if(fs::exists(dest))throw std::runtime_error("generated resource collides with staged file: "+g.logical);
+        publish::write_file(dest,g.bytes);
+        thumbnailCache.record_generated(g.logical);
+    }
     auto modulePlan=module_plan(composedCatalog,&mission);auto patchPlan=patch_sources(composedCatalog);publish::write_file(tx.path("EMBEDDED_EXECUTION_SCOPE_V1.tsv"),embeddedscope::report(composedCatalog));publish::write_file(tx.path("RESOURCE_MAP.tsv"),resource_map(planned.routes,planned.generated,mods));publish::write_file(tx.path("MODULE_PLAN.txt"),modulePlan.text);publish::write_file(tx.path("PATCH_SOURCES_V1.tsv"),patchPlan.text);publish::write_file(tx.path("PATCH_SCOPED_SOURCES_V3.tsv"),scopedPatchPlan.text);publish::write_file(tx.path("MISSION_THUMBNAILS_V1.tsv"),mission_thumbnail_report(mission.thumbnails));publish::write_file(tx.path("SESSION_CONTENT_V1.tsv"),session_content_tsv(mission));publish::write_file(tx.path("SOURCE_BRIDGE_V1.tsv"),sourcebridge::report(mods,mission));publish::write_file(tx.path("MISSION_SLOT_REGISTRY_NEXT.json"),mission.registry_json);if(!planned.weapon_registry_json.empty())publish::write_file(tx.path("WEAPON_INDEX_REGISTRY_NEXT.json"),planned.weapon_registry_json);publish::write_file(tx.path("PACKAGE_SET_STATE_NEXT.json"),packageStateJson);publish::write_file(tx.path("MOD_SET_STATE_NEXT.json"),modSetJson);publish::write_file(tx.path("MOD_SET.json"),modSetJson);publish::write_file(tx.path("MOD_SET_FINGERPRINT.txt"),modSetSha+"\n");publish::write_file(tx.path("CORE_GENERATION_SCHEMA"),std::string(kGenerationSchema)+"\n");const auto vanillaArchiveIdentity=vanilla::archive_identity(game);publish::write_file(tx.path("VANILLA_ARCHIVE_IDENTITY.txt"),vanillaArchiveIdentity+"\n");
-    auto sourceEnd=snapshot::collect(mods);
-    for(const auto&rel:sharedasset::live_object_paths(mods))snapshot::append_path(sourceEnd,mods,rel);
+    changes.begin_final_scan();
+    auto sourceEnd=snapshot::collect(mods,&changes);
+    for(const auto&rel:sharedasset::live_object_paths(mods))snapshot::append_path(sourceEnd,mods,rel,&changes);
     for(const auto&rel:mission.dependency_paths){
-        snapshot::append_path(sourceEnd,mods,rel);
+        snapshot::append_path(sourceEnd,mods,rel,&changes);
     }
     for(const auto&[key,rel]:baselineConsulted){
-        (void)key;snapshot::append_path(sourceEnd,mods,rel);
+        (void)key;snapshot::append_path(sourceEnd,mods,rel,&changes);
     }
     sourceEnd=snapshot::normalize(std::move(sourceEnd));
     for(const auto&[key,observed]:baselineObserved){
@@ -376,6 +452,7 @@ inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
     progress(cb,coreapi::Stage::Publish,0,1,L"Publishing prepared generation");
     tx.commit(generation,package::sha_bytes(stateBinding));
     recover_prepared_publish(mods);
-    progress(cb,coreapi::Stage::Done,1,1,L"Preparation complete");Output o;o.generation=generation;o.routes=planned.routes.size();o.generated=planned.generated.size();o.modules=modulePlan.count;o.patches=patchPlan.count;o.mml=mmlBuild.source_count;o.hakken_weapons=hakkenWeapons.gun_count;o.mission_packs=mission.allocations.size()+mission.legacy_loose.size()+mission.hakken_loose;o.semantic_cache_hits=planned.semantic_cache_hits;o.semantic_cache_misses=planned.semantic_cache_misses;return o;
+    changes.finish();
+    progress(cb,coreapi::Stage::Done,1,1,L"Preparation complete");Output o;o.source_hashes=changes.stats();o.generation=generation;o.routes=planned.routes.size()-thumbnailCache.hits;o.generated=planned.generated.size()+thumbnailCache.hits;o.thumbnail_hits=thumbnailCache.hits;o.modules=modulePlan.count;o.patches=patchPlan.count;o.mml=mmlBuild.source_count;o.hakken_weapons=hakkenWeapons.gun_count;o.mission_packs=mission.allocations.size()+mission.legacy_loose.size()+mission.hakken_loose;o.metadata_hits=mission.metadata_hits;o.metadata_misses=mission.metadata_misses;o.semantic_cache_hits=planned.semantic_cache_hits;o.semantic_cache_misses=planned.semantic_cache_misses;return o;
 }
 }
