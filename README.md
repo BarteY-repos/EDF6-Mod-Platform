@@ -1,8 +1,8 @@
 # EDF6 Mod Platform
 
-**1.1.0 · Windows x64**
+**1.2.1 · Windows x64**
 
-EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
+EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description and, per difficulty, its own weapon drop levels, online weapon and armor limits, and enemy HP and attack. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
 
 [BlueAmulet/EDFModLoader](https://github.com/BlueAmulet/EDFModLoader) is the main compatibility reference for the legacy plugin ABI, loose-file support and Patcher grammar. EDF6ML is an independent community project.
 
