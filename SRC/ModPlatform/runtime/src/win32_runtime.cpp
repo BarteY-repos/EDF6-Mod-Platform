@@ -32,10 +32,19 @@
 #include "edf6ml/session_v3_feature_flag.hpp"
 #include "edf6ml/session_v3_native_adapter.hpp"
 #include "edf6ml/configless_scope.hpp"
+#include "edf6ml/dialog_list_limit.hpp"
+#include "edf6ml/dialog_list_mouse.hpp"
 #include "edf6ml/hook_transaction.hpp"
 #include "edf6ml/sha256_tiny.hpp"
 #include "edf6ml/source_snapshot.hpp"
 #include "edf6ml/fix19/lobbySafetyV0H.hpp"
+// BUILD.ps1 generates edf6ml_build_id.h (version, commit); other builds stay "unversioned".
+#if __has_include("edf6ml_build_id.h")
+#include "edf6ml_build_id.h"
+#endif
+#ifndef EDF6ML_BUILD_ID
+#define EDF6ML_BUILD_ID "unversioned"
+#endif
 
 extern "C" bool edf6mlWinmmProxyInit() noexcept;
 
@@ -50,6 +59,7 @@ constexpr std::uintptr_t kOnBootRva=0x707130;
 constexpr std::uintptr_t kOnBootNativeSlotRva=0x20B3708;
 constexpr std::uintptr_t kMissionMgrGlobalRva=0x20B2890;
 constexpr std::uintptr_t kActivePackOffset=0x14FD0;
+constexpr std::uintptr_t kSelectedModeOffset=0x38;
 constexpr std::uintptr_t kLoadConfigRva=0xDA8E0;
 constexpr std::uintptr_t kConfigInitHookRva=0xD66CA;
 constexpr std::uintptr_t kConfigReloadHookRva=0xDB65B;
@@ -89,11 +99,17 @@ constexpr std::array<std::uint8_t,17> kExecScopeCommit70C3Prologue={0x89,0x82,0x
 constexpr std::array<std::uint8_t,17> kSessionUserSyncPrologue={0x48,0x8b,0x05,0x2d,0x13,0x92,0x01,0x8b,0x4c,0x24,0x54,0x89,0x88,0xd0,0x4f,0x01,0x00};
 constexpr std::array<std::uint8_t,15> kSessionReadyWaitPrologue={0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20};
 constexpr std::uint32_t kEdfTimestamp=0x678CCB46;
+constexpr std::array<std::uint8_t,15> kDialogListPrologue={0x49,0x83,0xbe,0x68,0x01,0x00,0x00,0x00,0x75,0x13,0x41,0xb0,0x01,0x33,0xd2};
 constexpr std::uint32_t kEdfSizeOfImage=0x022CE000;
 
 extern "C" void ASMedf6mlCriEntry();
 extern "C" void ASMedf6mlOnBootEntry();
 extern "C" void ASMedf6mlConfiglessInitLoad();
+extern "C" void ASMedf6mlDialogListLimit();
+extern "C" void ASMedf6mlDialogRowVisible();
+extern "C" void ASMedf6mlDialogMouseFocusA();
+extern "C" void ASMedf6mlDialogMouseFocusB();
+extern "C" void ASMedf6mlDialogListUpdate();
 extern "C" void ASMedf6mlConfiglessReloadLoad();
 extern "C" bool ASMedf6mlCheckMissionPackVerification(void*,int);
 extern "C" void ASMedf6mlSessionOwnerObserve();
@@ -109,6 +125,15 @@ std::uintptr_t g_edf6ml_onboot_return=0;
 std::uintptr_t g_edf6ml_onboot_native_slot=0;
 std::uintptr_t g_edf6ml_config_loadconfig=0;
 std::uintptr_t g_edf6ml_config_init_return=0;
+std::uintptr_t g_edf6ml_dialog_list_no_buttons=0;
+std::uintptr_t g_edf6ml_dialog_list_has_buttons=0;
+std::uintptr_t g_edf6ml_dialog_row_native=0;
+std::uintptr_t g_edf6ml_dialog_row_noscroll=0;
+std::uintptr_t g_edf6ml_dialog_row_visible=0;
+std::uintptr_t g_edf6ml_dialog_row_hidden=0;
+std::uintptr_t g_edf6ml_dialog_focus_a_return=0;
+std::uintptr_t g_edf6ml_dialog_focus_b_return=0;
+std::uintptr_t g_edf6ml_dialog_update_return=0;
 std::uintptr_t g_edf6ml_config_reload_return=0;
 std::uintptr_t g_edf6ml_session_owner_helper=0;
 std::uintptr_t g_edf6ml_session_owner_return=0;
@@ -291,6 +316,11 @@ static int ExecScopeSlot() noexcept {
 static int ActiveMissionSlot() noexcept {
     if(!g_edf_base)return -1;
     auto* mgr=*reinterpret_cast<std::uint8_t**>(g_edf_base+kMissionMgrGlobalRva);if(!mgr)return -1;
+    // The game writes +0x14FD0 only from the online room screens: offline it stays empty, or keeps
+    // the pack of the last room. The selected row of the mode table is what a mission is started from
+    // in both cases; SetMode (EDF+0xDC460) stores its index last, after the mode has been loaded.
+    const auto selected=mppp::lobby::runtime::ModeIdentityForOuterIndex(mgr,*reinterpret_cast<volatile int*>(mgr+kSelectedModeOffset));
+    if(selected.valid)return edf6ml::mission::ValidSlot(selected.pack)?selected.pack:-1;
     const int slot=*reinterpret_cast<volatile int*>(mgr+kActivePackOffset);return edf6ml::mission::ValidSlot(slot)?slot:-1;
 }
 
@@ -1118,6 +1148,9 @@ static bool RunNativeCorePreparation() noexcept {
     const auto abiRc=getProgress(&abiProbe);
     if(abiRc!=edf6ml::coreapi::Ok||abiProbe.abi!=edf6ml::coreapi::kAbi||abiProbe.size!=sizeof(abiProbe)){Log("native-core ABI mismatch rc=%lu abi=0x%08lx size=%lu expected_abi=0x%08lx expected_size=%llu",static_cast<unsigned long>(abiRc),static_cast<unsigned long>(abiProbe.abi),static_cast<unsigned long>(abiProbe.size),static_cast<unsigned long>(edf6ml::coreapi::kAbi),static_cast<unsigned long long>(sizeof(abiProbe)));return false;}
     Log("native-core ABI PASS abi=0x%08lx size=%lu",static_cast<unsigned long>(abiProbe.abi),static_cast<unsigned long>(abiProbe.size));
+    abiProbe.message[std::size(abiProbe.message)-1]=0;
+    Log("native-core version %ls",abiProbe.message[0]?abiProbe.message:L"<older core without version>");
+    if(std::wstring_view(abiProbe.message)!=L"EDF6MLCore " EDF6ML_BUILD_ID)Log("native-core version WARNING: winmm.dll and EDF6MLCore.dll come from different builds");
     Log("native-core prepare START");
     const ULONGLONG prepareStart=GetTickCount64();
     const std::uint32_t rc=prepare(g_game_root.data(),edf6ml::coreapi::InteractiveConflicts|edf6ml::coreapi::AllowProgressUi);
@@ -1128,6 +1161,12 @@ static bool RunNativeCorePreparation() noexcept {
     else if(rc==edf6ml::coreapi::Busy)Log("native-core BUSY -> abort launch");
     else Log("native-core FAIL rc=%lu -> abort launch",static_cast<unsigned long>(rc));
     std::fflush(g_log);ExitProcess(rc?rc:edf6ml::coreapi::Failed);return false;
+}
+
+static void LogMissionThumbnails(){
+    std::string text;if(!ReadGameFile(L"Mods\\.edf6ml\\shadow\\MISSION_THUMBNAILS_V1.tsv",text)){Log("mission-thumbnails none");return;}
+    std::size_t rows=0,pos=0;while(pos<text.size()){const auto nl=text.find('\n',pos);const auto end=nl==std::string::npos?text.size():nl;if(text.find('\t',pos)<end&&text[pos]!='#')++rows;pos=end+1;}
+    Log("mission-thumbnails entries=%llu",static_cast<unsigned long long>(rows));
 }
 
 static bool LoadMissionFileRoutes(){
@@ -1201,6 +1240,7 @@ static bool LoadMissionScopeFile(){
     for(std::size_t i=0;i<slots.size();++i)if(slots[i]!=providers[i].valid){
         g_mission.AssignManaged({});g_mission.SetConfigless(false,false);Log("mission-scope provider map mismatch -> disabled");return false;
     }
+    LogMissionThumbnails();
     if(!LoadMissionFileRoutes()){
         g_mission.AssignManaged({});g_mission.SetConfigless(false,false);Log("mission-scope file-route map invalid -> disabled");return false;
     }
@@ -1214,6 +1254,15 @@ static bool HashFilePortable(const std::wstring& path,std::array<std::uint8_t,32
     std::FILE* f=_wfopen(path.c_str(),L"rb");if(!f)return false;mppp::sha256tiny::Ctx c;mppp::sha256tiny::init(c);std::array<std::uint8_t,1<<15> buf{};
     for(;;){const std::size_t n=std::fread(buf.data(),1,buf.size(),f);if(n)mppp::sha256tiny::update(c,buf.data(),n);if(n<buf.size()){if(std::ferror(f)){std::fclose(f);return false;}break;}}
     std::fclose(f);out=mppp::sha256tiny::final(c);return true;
+}
+// Identifies the DLLs that are really in the game folder, independent of the version text.
+static void LogPlatformFiles(){
+    for(const wchar_t*rel:{L"winmm.dll",L"Mods\\.edf6ml\\EDF6MLCore.dll",L"Mods\\Plugins\\Patcher.dll"}){
+        std::array<wchar_t,kWinPathCap> path{};std::array<std::uint8_t,32> h{};
+        if(!GamePath(rel,path)||!HashFilePortable(path.data(),h)){Log("platform-file %ls unreadable",rel);continue;}
+        static constexpr char d[]="0123456789abcdef";char hex[65]{};for(std::size_t i=0;i<32;++i){hex[i*2]=d[h[i]>>4];hex[i*2+1]=d[h[i]&15];}
+        Log("platform-file %ls sha256=%s",rel,hex);
+    }
 }
 static bool AppPathToShadow(std::string_view app,std::wstring& out){
     constexpr std::string_view p="app:/";if(!app.starts_with(p)||app.size()<=p.size()||!g_game_root_ready)return false;
@@ -1304,6 +1353,31 @@ extern "C" const wchar_t* __fastcall edf6mlGetMissionPackVerificationName(int mi
     return (missionPackId&1)?L"MissionPackName1":L"MissionPackName2";
 }
 
+// The bar of every limited list; see dialog_list_mouse.hpp.
+static void __fastcall DialogBarNothing(void*,int) noexcept {}
+static const void* const kDialogBarVtable[2]={reinterpret_cast<const void*>(&DialogBarNothing),reinterpret_cast<const void*>(&edf6ml::dialoglist::Draw)};
+static const void* const kDialogBarCtrlVtable[2]={reinterpret_cast<const void*>(&DialogBarNothing),reinterpret_cast<const void*>(&DialogBarNothing)};
+static edf6ml::dialoglist::Bar g_dialog_bar{kDialogBarVtable,kDialogBarCtrlVtable};
+static bool g_dialog_mouse=false;
+
+extern "C" int __fastcall edf6mlDialogRowVisible(const void* parent,const void* row) noexcept {return edf6ml::dialoglist::RowVisible(g_dialog_bar,parent,row);}
+extern "C" void __fastcall edf6mlDialogMouseFocus(void* row) noexcept {edf6ml::dialoglist::MouseFocus(g_dialog_bar,reinterpret_cast<std::uintptr_t>(g_edf_base),row);}
+extern "C" void __fastcall edf6mlDialogListUpdate(void* group,void* input) noexcept {
+    const auto action=edf6ml::dialoglist::Update(g_dialog_bar,reinterpret_cast<std::uintptr_t>(g_edf_base),group,input);
+    static std::atomic<bool> wheel{false},drag{false};
+    if(action==edf6ml::dialoglist::MouseAction::Wheel&&!wheel.exchange(true))Log("dialog-list: scrolled with the mouse wheel");
+    if(action==edf6ml::dialoglist::MouseAction::Drag&&!drag.exchange(true))Log("dialog-list: scrolled with the bar");
+}
+
+extern "C" void __fastcall edf6mlLimitDialogList(void* group,const void* param,const void* frame) noexcept {
+    const auto edf=reinterpret_cast<std::uintptr_t>(g_edf_base);
+    if(edf6ml::dialoglist::Limit(edf,group,edf6ml::dialoglist::CallerParam(edf,param,frame))){
+        if(g_dialog_mouse)edf6ml::dialoglist::Attach(g_dialog_bar,edf,group);
+        static std::atomic<bool> logged{false};
+        if(!logged.exchange(true))Log("dialog-list: list is taller than the screen, scrolling enabled");
+    }
+}
+
 static bool InstallRuntimeHooks(HMODULE edf){
     if(!ProfileHasVfs()){Log("hook-install SKIP profile=bootstrap");return true;}
     // From this point the process already carries the early OnBoot detour and
@@ -1325,6 +1399,28 @@ static bool InstallRuntimeHooks(HMODULE edf){
     edf6ml::hook::Transaction tx;
     g_edf6ml_cri_return=reinterpret_cast<std::uintptr_t>(base+kCriOpenRva+kCriPrologue.size());
     if(!tx.AbsoluteJump(base+kCriOpenRva,reinterpret_cast<const void*>(&ASMedf6mlCriEntry),kCriPrologue))return false;
+    // Long lists of game modes scroll instead of sliding under the title band.
+    // Only a display aid: another plugin already at this site is not an error.
+    if(std::memcmp(base+edf6ml::dialoglist::kHookRva,kDialogListPrologue.data(),kDialogListPrologue.size())!=0)Log("dialog-list: site already changed, long lists keep the native layout");
+    else{
+        g_edf6ml_dialog_list_no_buttons=reinterpret_cast<std::uintptr_t>(base+edf6ml::dialoglist::kNoButtonsRva);
+        g_edf6ml_dialog_list_has_buttons=reinterpret_cast<std::uintptr_t>(base+edf6ml::dialoglist::kHasButtonsRva);
+        if(!tx.AbsoluteJump(base+edf6ml::dialoglist::kHookRva,reinterpret_cast<const void*>(&ASMedf6mlDialogListLimit),kDialogListPrologue))return false;
+        namespace dl=edf6ml::dialoglist;
+        if(!dl::MouseSitesNative(base))Log("dialog-list: mouse sites already changed, long lists scroll with the keys only");
+        else{
+            const auto at=[&](std::uintptr_t rva){return reinterpret_cast<std::uintptr_t>(base+rva);};
+            g_edf6ml_dialog_row_native=at(dl::kRowNativeRva);g_edf6ml_dialog_row_noscroll=at(dl::kRowNoScrollRva);
+            g_edf6ml_dialog_row_visible=at(dl::kRowVisibleRva);g_edf6ml_dialog_row_hidden=at(dl::kRowHiddenRva);
+            g_edf6ml_dialog_focus_a_return=at(dl::kFocusReturnARva);g_edf6ml_dialog_focus_b_return=at(dl::kFocusReturnBRva);
+            g_edf6ml_dialog_update_return=at(dl::kUpdateReturnRva);
+            if(!tx.AbsoluteJump(base+dl::kRowHookRva,reinterpret_cast<const void*>(&ASMedf6mlDialogRowVisible),dl::kRowPrologue)||
+               !tx.AbsoluteJump(base+dl::kFocusHookARva,reinterpret_cast<const void*>(&ASMedf6mlDialogMouseFocusA),dl::kFocusAPrologue)||
+               !tx.AbsoluteJump(base+dl::kFocusHookBRva,reinterpret_cast<const void*>(&ASMedf6mlDialogMouseFocusB),dl::kFocusBPrologue)||
+               !tx.AbsoluteJump(base+dl::kUpdateHookRva,reinterpret_cast<const void*>(&ASMedf6mlDialogListUpdate),dl::kUpdatePrologue))return false;
+            g_dialog_mouse=true;
+        }
+    }
     if(missionHooks){
         // MissionPack compatibility: only policy-marked authored slots use base-owned entitlement; official and legacy/import slots retain MPPP parity.
         if(!tx.Mppp15PlusNop3(base+kMissionPackVerifyRva,reinterpret_cast<const void*>(&ASMedf6mlCheckMissionPackVerification),kMissionPackVerifyPrologue))return false;
@@ -1422,6 +1518,8 @@ extern "C" unsigned char __fastcall edf6mlConfiglessAfterBaseConfig(void* missio
 extern "C" void __fastcall edf6mlOnBootPrepare() noexcept {
     bool expected=false;if(!g_runtime_init.compare_exchange_strong(expected,true,std::memory_order_acq_rel))return;
     OpenLog();Log("onboot-enter");
+    Log("mod-platform version " EDF6ML_BUILD_ID);
+    LogPlatformFiles();
     if(!g_game_root_ready){Log("runtime-root FAIL module-root-unavailable");g_boot.Fail();return;}
     std::array<wchar_t,kWinPathCap> observedCwd{};const bool rootOk=CurrentDirectoryMatchesGameRoot(&observedCwd);
     Log("runtime-root %s module=%ls cwd=%ls",rootOk?"PASS":"FAIL",g_game_root.data(),observedCwd[0]?observedCwd.data():L"<unavailable>");

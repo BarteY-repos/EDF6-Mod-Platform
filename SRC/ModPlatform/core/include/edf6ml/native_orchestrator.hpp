@@ -26,7 +26,7 @@
 
 namespace edf6ml::core::orchestrator {
 namespace fs=std::filesystem;
-inline constexpr std::string_view kGenerationSchema="EDF6ML_NATIVE_CORE_GENERATION_V37";
+inline constexpr std::string_view kGenerationSchema="EDF6ML_NATIVE_CORE_GENERATION_V41";
 using ProgressFn=std::function<void(coreapi::Stage,std::uint32_t,std::uint32_t,std::wstring_view)>;
 
 inline std::string read_text(const fs::path&p){std::ifstream f(p,std::ios::binary);if(!f)return {};return std::string((std::istreambuf_iterator<char>(f)),{});}
@@ -281,6 +281,23 @@ inline PlanText scoped_patch_sources_v3(const package::Catalog&cat,const mission
 }
 inline std::string resource_map(const std::vector<plan::Route>&routes,const std::vector<plan::Generated>&generated,const fs::path&mods){std::vector<std::pair<std::string,std::string>> rows;rows.reserve(routes.size()+generated.size());for(const auto&r:routes)rows.emplace_back(r.logical,utf8(fs::absolute(r.source)));for(const auto&g:generated)rows.emplace_back(g.logical,utf8(fs::absolute(mods/".edf6ml"/"shadow"/fs::path(g.logical))));std::sort(rows.begin(),rows.end(),[](const auto&a,const auto&b){return package::fold(a.first)<package::fold(b.first);});for(std::size_t i=1;i<rows.size();++i)if(package::fold(rows[i-1].first)==package::fold(rows[i].first))throw std::runtime_error("duplicate final resource route: "+rows[i].first);std::string o="EDF6ML_RESOURCE_MAP_V1\n";for(const auto&[logical,target]:rows)o+=hex(logical)+"\t"+hex(target)+"\n";o+="EOF\n";return o;}
 
+// Adds MissionBundle thumbnail entries on top of whatever the provider plan chose for the base
+// mission-list IMAGE.RAB files (vanilla, a loose replacement, or a merged RAB), so other mods'
+// changes to those archives are kept. The result is always published as a generated resource.
+template<class Reader>inline void apply_mission_thumbnails(plan::Result&planned,const std::vector<missionbundle::ThumbnailClaim>&claims,const Reader&baselineReader){
+    for(const char*mode:{"OFFLINE","ONLINE"}){
+        const std::string logical=std::string("MISSION/MISSIONLIST.")+mode+".IMAGE.RAB";const auto key=package::fold(logical);
+        std::vector<std::uint8_t> base;std::vector<std::string> providers;bool found=false;
+        for(auto it=planned.generated.begin();it!=planned.generated.end();++it)if(package::fold(it->logical)==key){base=it->bytes;providers=it->providers;planned.generated.erase(it);found=true;break;}
+        if(!found)for(auto it=planned.routes.begin();it!=planned.routes.end();++it)if(package::fold(it->logical)==key){base=read_file_bytes(it->source);providers.push_back(it->provider);planned.routes.erase(it);found=true;break;}
+        if(!found)base=baselineReader(logical);
+        providers.push_back("edf6ml.mission-thumbnails");
+        planned.generated.push_back({logical,missionbundle::add_thumbnail_entries(base,claims,logical),std::move(providers),0,false});
+    }
+    std::sort(planned.generated.begin(),planned.generated.end(),[](const auto&a,const auto&b){return package::fold(a.logical)<package::fold(b.logical);});
+}
+// Read back by the runtime for the log; also shows which list key each custom image was given.
+inline std::string mission_thumbnail_report(const std::vector<missionbundle::ThumbnailClaim>&claims){std::string o="EDF6ML_MISSION_THUMBNAILS_V1\n#owner\tlist_key\tentry\tsha256\n";for(const auto&c:claims)o+=c.owner+"\t"+c.key+"\t"+c.entry+"\t"+c.sha256+"\n";return o+"EOF\n";}
 struct Output{bool fast_path=false;std::string generation;std::size_t routes=0,generated=0,modules=0,patches=0,mml=0,hakken_weapons=0,mission_packs=0,semantic_cache_hits=0,semantic_cache_misses=0;};
 
 inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
@@ -328,12 +345,13 @@ inline Output prepare(const fs::path&gameRoot,const ProgressFn&cb={}){
     auto hakkenWeapons=hakken::build_weapons(mods,baselineReader);if(hakkenWeapons.active){composedCatalog.active.push_back(hakkenWeapons.synthetic);composedCatalog.packages.push_back(hakkenWeapons.synthetic);composedFingerprint=package::sha_bytes(composedFingerprint+"\nHAKKEN_EWC="+hakkenWeapons.synthetic.fingerprint);}
     composedCatalog.set_fingerprint=composedFingerprint;
     plan::Hooks planHooks;planHooks.vanilla=baselineReader;planHooks.vanilla_token=baselineToken;planHooks.canonical_vanilla=canonicalVanillaReader;planHooks.progress=cb;planHooks.mission_scoped=&scopePlan.scoped;planHooks.weapon_guard_requested=!loose_baseline_path(mods,weaponindex::kTableLogical).empty();for(auto locale:weaponindex::kLocales)if(!loose_baseline_path(mods,weaponindex::text_logical(locale)).empty())planHooks.weapon_guard_requested=true;auto planned=plan::build(composedCatalog,mods,planHooks);
+    if(!mission.thumbnails.empty())apply_mission_thumbnails(planned,mission.thumbnails,baselineReader);
     for(const auto&[key,rel]:baselineConsulted){
         (void)key;snapshot::append_path(sourceStart,mods,rel);
     }
     sourceStart=snapshot::normalize(std::move(sourceStart));
     progress(cb,coreapi::Stage::Encode,3,4,L"Writing generated resources");for(const auto&g:planned.generated)publish::write_file(tx.path(g.logical),g.bytes);
-    auto modulePlan=module_plan(composedCatalog,&mission);auto patchPlan=patch_sources(composedCatalog);publish::write_file(tx.path("EMBEDDED_EXECUTION_SCOPE_V1.tsv"),embeddedscope::report(composedCatalog));publish::write_file(tx.path("RESOURCE_MAP.tsv"),resource_map(planned.routes,planned.generated,mods));publish::write_file(tx.path("MODULE_PLAN.txt"),modulePlan.text);publish::write_file(tx.path("PATCH_SOURCES_V1.tsv"),patchPlan.text);publish::write_file(tx.path("PATCH_SCOPED_SOURCES_V3.tsv"),scopedPatchPlan.text);publish::write_file(tx.path("SESSION_CONTENT_V1.tsv"),session_content_tsv(mission));publish::write_file(tx.path("SOURCE_BRIDGE_V1.tsv"),sourcebridge::report(mods,mission));publish::write_file(tx.path("MISSION_SLOT_REGISTRY_NEXT.json"),mission.registry_json);if(!planned.weapon_registry_json.empty())publish::write_file(tx.path("WEAPON_INDEX_REGISTRY_NEXT.json"),planned.weapon_registry_json);publish::write_file(tx.path("PACKAGE_SET_STATE_NEXT.json"),packageStateJson);publish::write_file(tx.path("MOD_SET_STATE_NEXT.json"),modSetJson);publish::write_file(tx.path("MOD_SET.json"),modSetJson);publish::write_file(tx.path("MOD_SET_FINGERPRINT.txt"),modSetSha+"\n");publish::write_file(tx.path("CORE_GENERATION_SCHEMA"),std::string(kGenerationSchema)+"\n");const auto vanillaArchiveIdentity=vanilla::archive_identity(game);publish::write_file(tx.path("VANILLA_ARCHIVE_IDENTITY.txt"),vanillaArchiveIdentity+"\n");
+    auto modulePlan=module_plan(composedCatalog,&mission);auto patchPlan=patch_sources(composedCatalog);publish::write_file(tx.path("EMBEDDED_EXECUTION_SCOPE_V1.tsv"),embeddedscope::report(composedCatalog));publish::write_file(tx.path("RESOURCE_MAP.tsv"),resource_map(planned.routes,planned.generated,mods));publish::write_file(tx.path("MODULE_PLAN.txt"),modulePlan.text);publish::write_file(tx.path("PATCH_SOURCES_V1.tsv"),patchPlan.text);publish::write_file(tx.path("PATCH_SCOPED_SOURCES_V3.tsv"),scopedPatchPlan.text);publish::write_file(tx.path("MISSION_THUMBNAILS_V1.tsv"),mission_thumbnail_report(mission.thumbnails));publish::write_file(tx.path("SESSION_CONTENT_V1.tsv"),session_content_tsv(mission));publish::write_file(tx.path("SOURCE_BRIDGE_V1.tsv"),sourcebridge::report(mods,mission));publish::write_file(tx.path("MISSION_SLOT_REGISTRY_NEXT.json"),mission.registry_json);if(!planned.weapon_registry_json.empty())publish::write_file(tx.path("WEAPON_INDEX_REGISTRY_NEXT.json"),planned.weapon_registry_json);publish::write_file(tx.path("PACKAGE_SET_STATE_NEXT.json"),packageStateJson);publish::write_file(tx.path("MOD_SET_STATE_NEXT.json"),modSetJson);publish::write_file(tx.path("MOD_SET.json"),modSetJson);publish::write_file(tx.path("MOD_SET_FINGERPRINT.txt"),modSetSha+"\n");publish::write_file(tx.path("CORE_GENERATION_SCHEMA"),std::string(kGenerationSchema)+"\n");const auto vanillaArchiveIdentity=vanilla::archive_identity(game);publish::write_file(tx.path("VANILLA_ARCHIVE_IDENTITY.txt"),vanillaArchiveIdentity+"\n");
     auto sourceEnd=snapshot::collect(mods);
     for(const auto&rel:sharedasset::live_object_paths(mods))snapshot::append_path(sourceEnd,mods,rel);
     for(const auto&rel:mission.dependency_paths){

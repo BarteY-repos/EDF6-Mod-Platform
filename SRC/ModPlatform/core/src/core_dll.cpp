@@ -14,6 +14,13 @@
 #include "edf6ml/native_publish.hpp"
 #include "edf6ml/native_ui_win32.hpp"
 #include "edf6ml/sha256_tiny.hpp"
+// BUILD.ps1 generates edf6ml_build_id.h (version, commit); other builds stay "unversioned".
+#if __has_include("edf6ml_build_id.h")
+#include "edf6ml_build_id.h"
+#endif
+#ifndef EDF6ML_BUILD_ID
+#define EDF6ML_BUILD_ID "unversioned"
+#endif
 
 namespace {
 using namespace edf6ml;
@@ -73,4 +80,4 @@ EDF6ML_CORE_EXPORT std::uint32_t EDF6MLCore_PrepareW(const wchar_t* gameRoot,std
     }catch(const std::exception&e){std::string m=e.what();SetProgress(edf6ml::coreapi::Stage::Failed,0,0,L"Native preparation failed");try{if(gameRoot&&*gameRoot)LastError(std::filesystem::path(gameRoot),m+"\n");}catch(...){}if((flags&edf6ml::coreapi::InteractiveConflicts)!=0)edf6ml::core::ui::error_box_utf8(std::string("EDF6 Mod Platform could not prepare the game.\n\n")+m);return edf6ml::coreapi::Failed;}catch(...){SetProgress(edf6ml::coreapi::Stage::Failed,0,0,L"Native preparation failed");if((flags&edf6ml::coreapi::InteractiveConflicts)!=0)edf6ml::core::ui::error_box(L"EDF6 Mod Platform failed with an unknown native error.");return edf6ml::coreapi::Failed;}
 }
 
-BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){DisableThreadLibraryCalls(h);InterlockedExchange(&g_exec_scope_slot,-1);SetProgress(edf6ml::coreapi::Stage::Idle,0,0,L"");}return TRUE;}
+BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){DisableThreadLibraryCalls(h);InterlockedExchange(&g_exec_scope_slot,-1);SetProgress(edf6ml::coreapi::Stage::Idle,0,0,L"EDF6MLCore " EDF6ML_BUILD_ID);}return TRUE;}

@@ -1,8 +1,8 @@
 # EDF6 Mod Platform
 
-**1.0.0 · Windows x64**
+**1.1.0 · Windows x64**
 
-EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
+EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
 
 [BlueAmulet/EDFModLoader](https://github.com/BlueAmulet/EDFModLoader) is the main compatibility reference for the legacy plugin ABI, loose-file support and Patcher grammar. EDF6ML is an independent community project.
 
@@ -25,7 +25,7 @@ Use Windows x64 and PowerShell 5.1 or later. The build was verified with Zig 0.1
 | Patcher plugin | `Mods/Plugins/Patcher.dll` |
 | Platform core | `Mods/.edf6ml/EDF6MLCore.dll` |
 
-Start EDF6 normally. Mod discovery and plugin initialization happen at startup. Restart EDF6 after changing the mod set.
+Start EDF6 normally. `EDF6ModLoader.log` in the game folder starts with the platform version and the SHA-256 of the three DLLs that are loaded. Mod discovery and plugin initialization happen at startup. Restart EDF6 after changing the mod set.
 
 ## License and credits
 
