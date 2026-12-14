@@ -13,6 +13,7 @@
 #include <vector>
 #include "edf6ml/core_api.hpp"
 #include "edf6ml/native_conflict_flow.hpp"
+#include "edf6ml/native_mission_bundle.hpp"
 
 namespace edf6ml::core::ui {
 namespace fs = std::filesystem;
@@ -33,6 +34,18 @@ inline void error_box(std::wstring_view message, std::wstring_view title = L"EDF
     } catch (...) {}
 }
 inline void error_box_utf8(std::string_view message) noexcept { error_box(widen(message)); }
+
+// Asks whether a bundle's changed DLL may run. "No" is the default button, because the DLL is code.
+inline bool accept_changed_plugin(const missionbundle::PluginHashMismatch& m) {
+    const std::wstring text = L"A plugin of this MissionBundle is not the version its bundle.json describes.\n\n"
+        L"Bundle:  " + widen(m.bundle_name.empty() ? m.bundle_id : m.bundle_name) + L"\nPlugin:  " + widen(m.path) +
+        L"\nExpected:  " + widen(m.pinned.substr(0, 12)) + L"\nFound:  " + widen(m.actual.substr(0, 12)) +
+        L"\n\nUse the new version?\n\n"
+        L"Yes: the checksum in bundle.json is updated and EDF6 starts. Choose this if you updated the plugin yourself or trust where it came from.\n"
+        L"No: EDF6 closes and nothing is changed.\n\n"
+        L"For online play, every player needs the same plugin version.";
+    return MessageBoxW(nullptr, text.c_str(), L"EDF6 Mod Platform \u2014 Plugin changed", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES;
+}
 
 namespace detail {
 constexpr int kConflictWidth = 820;

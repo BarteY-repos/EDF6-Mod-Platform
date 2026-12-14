@@ -1,6 +1,6 @@
 # EDF6 Mod Platform
 
-**1.2.2 · Windows x64**
+**1.2.3 · Windows x64**
 
 EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description and, per difficulty, its own weapon drop levels, online weapon and armor limits, and enemy HP and attack. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
 
@@ -26,6 +26,10 @@ Use Windows x64 and PowerShell 5.1 or later. The build was verified with Zig 0.1
 | Platform core | `Mods/.edf6ml/EDF6MLCore.dll` |
 
 Start EDF6 normally. `EDF6ModLoader.log` in the game folder starts with the platform version and the SHA-256 of the three DLLs that are loaded. Mod discovery and plugin initialization happen at startup. Restart EDF6 after changing the mod set.
+
+## Changed bundle plugins
+
+A MissionBundle names the SHA-256 of each of its plugin DLLs in `bundle.json`. If a DLL is a different version, the loader asks at startup whether to use it. **Yes** updates the checksum in `bundle.json` and starts the game. **No** closes the game and changes nothing. Choose Yes only if you updated the plugin yourself or trust where it came from. For online play, every player needs the same plugin version.
 
 ## Faster preparation
 

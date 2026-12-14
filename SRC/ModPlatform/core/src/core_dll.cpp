@@ -73,6 +73,12 @@ EDF6ML_CORE_EXPORT std::uint32_t EDF6MLCore_PrepareW(const wchar_t* gameRoot,std
                     const auto outcome=edf6ml::core::ui::resolve_conflicts(mods);if(outcome==edf6ml::core::conflict_flow::Outcome::Cancelled){LastError(rootPath,"semantic conflict resolution cancelled by user\n");return edf6ml::coreapi::Cancelled;}
                     SetProgress(edf6ml::coreapi::Stage::FastCheck,0,1,L"Rebuilding after conflict decision");continue;
                 }
+                if(const auto*changed=dynamic_cast<const edf6ml::core::missionbundle::PluginHashMismatch*>(&e);changed&&(flags&edf6ml::coreapi::InteractiveConflicts)!=0){
+                    SetProgress(edf6ml::coreapi::Stage::Conflict,0,0,L"Waiting for a decision about a changed plugin");
+                    if(!edf6ml::core::ui::accept_changed_plugin(*changed)){LastError(rootPath,m+" (declined by user)\n");return edf6ml::coreapi::Cancelled;}
+                    edf6ml::core::missionbundle::accept_plugin_hash(*changed);
+                    SetProgress(edf6ml::coreapi::Stage::FastCheck,0,1,L"Preparing with the new plugin");continue;
+                }
                 LastError(rootPath,m+"\n");SetProgress(edf6ml::coreapi::Stage::Failed,0,0,L"Native preparation failed");if((flags&edf6ml::coreapi::InteractiveConflicts)!=0)edf6ml::core::ui::error_box_utf8(std::string("Automatic mod preparation failed. EDF6 will close.\n\n")+m);return edf6ml::coreapi::Failed;
             }
         }
