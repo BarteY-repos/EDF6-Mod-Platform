@@ -38,6 +38,7 @@ struct Stats {
     std::size_t promoted_files{};
     std::size_t restored_files{};
     std::size_t gc_objects{};
+    bool manifest_changed{};
 };
 
 inline std::string fold(std::string s) {
@@ -147,15 +148,21 @@ inline std::string encode_manifest(const Manifest& manifest) {
     return json::canonical(json::Value(std::move(root))) + "\n";
 }
 
-inline void write_manifest(const Bundle& b, const Manifest& manifest) {
+inline bool write_manifest(const Bundle& b, const Manifest& manifest) {
     const auto p = manifest_path(b);
     if (manifest.empty()) {
         std::error_code ec;
-        fs::remove(p, ec);
+        const bool removed = fs::remove(p, ec);
         if (ec) throw std::runtime_error("cannot remove empty shared asset manifest: " + ec.message());
-        return;
+        return removed;
     }
-    atomicfile::write(p, encode_manifest(manifest));
+    const auto text = encode_manifest(manifest);
+    if (fs::is_regular_file(p) && !missionbundle::linkish(p)) {
+        const auto bytes = missionbundle::read_bytes(p);
+        if (std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()) == text) return false;
+    }
+    atomicfile::write(p, text);
+    return true;
 }
 
 struct Root {
@@ -317,7 +324,8 @@ inline void verify_physical_unchanged(const Ref& ref) {
         throw std::runtime_error("promoted shared asset source changed before removal: " + ref.physical.string());
 }
 
-inline Stats reconcile(const fs::path& mods, const std::vector<Bundle>& bundles) {
+inline Stats reconcile(const fs::path& mods, const std::vector<Bundle>& bundles,
+                       const snapshot::FileIndex* index = nullptr, usn::Index* changes = nullptr) {
     struct BundleState {
         const Bundle* bundle{};
         std::vector<Root> roots;
@@ -365,7 +373,9 @@ inline Stats reconcile(const fs::path& mods, const std::vector<Bundle>& bundles)
                 const auto rel_key = fold(rel);
                 if (!state.physical_paths.insert(rel_key).second) continue;
                 const auto bytes = fs::file_size(it->path());
-                const auto sha = package::sha_file(it->path());
+                // Group by the initial scan. Copy checks and the check immediately
+                // before deleting a duplicate always read the physical bytes again.
+                const auto sha = index ? index->digest(it->path()) : package::sha_file(it->path());
                 add_ref({state.bundle, rel, {}, sha, ext, object_rel(sha, ext), bytes, it->path(), true});
             }
         }
@@ -404,7 +414,9 @@ inline Stats reconcile(const fs::path& mods, const std::vector<Bundle>& bundles)
             copy_verified_atomic(source->physical, dst, sample.sha, sample.bytes);
         } else {
             verify_object_quick(mods, Entry{sample.rel, sample.sha, sample.bytes, sample.object});
-            if (package::sha_file(dst) != sample.sha)
+            const auto sha = changes && sample.bytes >= usn::min_bytes
+                ? changes->digest(dst, sample.bytes) : package::sha_file(dst);
+            if (sha != sample.sha)
                 throw std::runtime_error("shared asset canonical object hash mismatch: " + sample.object);
         }
     }
@@ -435,7 +447,8 @@ inline Stats reconcile(const fs::path& mods, const std::vector<Bundle>& bundles)
             target[fold(ref.rel)] = Entry{ref.rel, ref.sha, ref.bytes, ref.object};
         }
     }
-    for (auto& state : states) write_manifest(*state.bundle, state.target_manifest);
+    for (auto& state : states)
+        if (write_manifest(*state.bundle, state.target_manifest)) stats.manifest_changed = true;
 
     // 4. Only after every manifest has been published may physical duplicates be
     // removed. A crash before this phase leaves redundant, but recoverable bytes.

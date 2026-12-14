@@ -1,6 +1,6 @@
 # EDF6 Mod Platform
 
-**1.2.1 · Windows x64**
+**1.2.2 · Windows x64**
 
 EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description and, per difficulty, its own weapon drop levels, online weapon and armor limits, and enemy HP and attack. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
 
@@ -26,6 +26,18 @@ Use Windows x64 and PowerShell 5.1 or later. The build was verified with Zig 0.1
 | Platform core | `Mods/.edf6ml/EDF6MLCore.dll` |
 
 Start EDF6 normally. `EDF6ModLoader.log` in the game folder starts with the platform version and the SHA-256 of the three DLLs that are loaded. Mod discovery and plugin initialization happen at startup. Restart EDF6 after changing the mod set.
+
+## Faster preparation
+
+Since 1.2.2 the loader reuses work from the previous start instead of preparing every mod from scratch.
+
+- The first start after the update reads every mod file in full, so it takes longer than the next ones. Later starts reuse the stored checksum of a file of 64 KiB or more while its NTFS change record stays the same. Smaller files, and files on drives without a usable NTFS change journal, are always read in full.
+- Generated mission lists and thumbnail archives are reused while their sources stay the same.
+- The mod files are still checked again before a prepared set is published.
+
+`Mods/.edf6ml/state/SOURCE_HASH_LAST_CHECK.txt` shows how many checksums of large files were reused and how many were calculated. To make the loader read every file in full, create an empty file named `FORCE_FULL_HASH`, without an extension, in `Mods/.edf6ml/state`. Delete that file to use the stored checksums again. Do not delete the `state` folder: it also holds your slot and weapon registries.
+
+To go back, close EDF6 and restore the three DLLs of the previous version.
 
 ## License and credits
 

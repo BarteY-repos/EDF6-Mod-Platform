@@ -24,6 +24,17 @@ inline void durable_flush(const fs::path&p){
 inline void write_file(const fs::path&p,std::string_view s){fs::create_directories(p.parent_path());{std::ofstream f(p,std::ios::binary|std::ios::trunc);if(!f)throw std::runtime_error("cannot create: "+p.string());f.write(s.data(),std::streamsize(s.size()));f.flush();if(!f)throw std::runtime_error("cannot write: "+p.string());}durable_flush(p);}
 inline void write_file(const fs::path&p,const std::vector<std::uint8_t>&b){fs::create_directories(p.parent_path());{std::ofstream f(p,std::ios::binary|std::ios::trunc);if(!f)throw std::runtime_error("cannot create: "+p.string());if(!b.empty())f.write(reinterpret_cast<const char*>(b.data()),std::streamsize(b.size()));f.flush();if(!f)throw std::runtime_error("cannot write: "+p.string());}durable_flush(p);}
 inline void remove_tree(const fs::path&p){std::error_code ec;fs::remove_all(p,ec);if(ec)throw std::runtime_error("cannot remove tree: "+p.string()+": "+ec.message());}
+// Source and destination are platform-generated files, never user payloads.
+// Both generations treat these files as immutable. The stage must own a new
+// directory entry so rollback can discard it without touching the old one.
+inline void stage_immutable(const fs::path&source,const fs::path&dest){
+    std::error_code ec;
+    fs::create_hard_link(source,dest,ec);
+    if(ec){
+        fs::copy_file(source,dest);
+        durable_flush(dest);
+    }
+}
 struct Transaction {
     fs::path owner,live,stage,backup,journal;bool committed=false,stage_ready=false;
     static constexpr std::string_view kStateJournal="EDF6ML_NATIVE_STATE_PUBLISH_V1\n";
@@ -63,6 +74,21 @@ struct Transaction {
     ~Transaction(){if(!committed&&stage_ready){std::error_code ec;fs::remove_all(stage,ec);}}
     void recover(){recover_only(owner.parent_path());}
     fs::path path(std::string_view rel)const{return stage/fs::path(rel);}
+    // A transient Windows handle without FILE_SHARE_DELETE can prevent a directory
+    // rename just after staging. Retry only the failed rename, never the build.
+    static void rename_generation(const fs::path&from,const fs::path&to,std::error_code&ec){
+        fs::rename(from,to,ec);
+#ifdef _WIN32
+        for(DWORD delay:{10u,20u,40u,80u,160u}){
+            if(!ec)return;
+            if(ec!=std::errc::permission_denied&&ec!=std::errc::device_or_resource_busy&&
+               ec!=std::error_code(ERROR_SHARING_VIOLATION,std::system_category())&&
+               ec!=std::error_code(ERROR_LOCK_VIOLATION,std::system_category()))return;
+            Sleep(delay);
+            fs::rename(from,to,ec);
+        }
+#endif
+    }
     void commit(std::string_view generation,std::string_view stateBindingSha={}){
         write_file(stage/"GENERATION_COMPLETE_V1",std::string(generation)+"\n");
         if(stateBindingSha.empty()){
@@ -74,9 +100,9 @@ struct Transaction {
             stage_ready=false;
         }
         std::error_code ec;if(fs::exists(backup,ec))fs::remove_all(backup,ec);
-        if(fs::exists(live,ec)){fs::rename(live,backup,ec);if(ec)throw std::runtime_error("publish live->backup failed: "+ec.message());}
-        ec.clear();fs::rename(stage,live,ec);
-        if(ec){std::error_code r;if(fs::exists(backup,r)&&!fs::exists(live,r))fs::rename(backup,live,r);throw std::runtime_error("publish stage->live failed: "+ec.message());}
+        if(fs::exists(live,ec)){rename_generation(live,backup,ec);if(ec)throw std::runtime_error("publish live->backup failed: "+ec.message());}
+        ec.clear();rename_generation(stage,live,ec);
+        if(ec){std::error_code r;if(fs::exists(backup,r)&&!fs::exists(live,r))rename_generation(backup,live,r);throw std::runtime_error("publish stage->live failed: "+ec.message());}
         if(!stateBindingSha.empty()){
             // The core finalizes the durable registries from this generation.
             // Preserve the journal across a failure in any of those writes.
