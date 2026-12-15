@@ -1,6 +1,12 @@
 # EDF6 Mod Platform
 
-**1.2.3 · Windows x64**
+**1.2.4 · Windows x64**
+
+## Startup crash fixed in 1.2.4
+
+EDF6 could close a few seconds after launch, even with no mods installed. The loader now keeps a large path buffer off the thread stack. You can update by replacing the three DLLs listed below. No INI file is required.
+
+**A special thank you to LuBzEur0b3at$ from the EDF Discord.** You reported the crash, tested successive builds and sent the Windows error reports that helped us pinpoint the stack overflow. You then confirmed that the fixed build reached the title screen on the same PC. Thank you for sticking with us through every round of testing.
 
 EDF6 Mod Platform (EDF6ML) loads and composes mods for **EARTH DEFENSE FORCE 6**. It supports loose files, compatible DLL/ASI plugins, Patcher text patches, legacy MML, folder packages and `.edf6mod` archives. MissionBundles support custom campaigns, stable local slots, scoped resources and SHA-256-pinned native plugins. Each mission can carry its own title and description per language and its own DDS thumbnail in the mission select list (DXT1, 440×220 like the game’s own images), and each pack its own game mode description and, per difficulty, its own weapon drop levels, online weapon and armor limits, and enemy HP and attack. Long game mode lists scroll with the keyboard, the mouse wheel and the scroll bar. The platform also supports semantic merges for shared game tables, weapon text with locale fallback, and legacy HAKKEN EWC/EMPC inputs.
 

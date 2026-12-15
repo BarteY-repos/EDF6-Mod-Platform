@@ -192,7 +192,9 @@ static std::size_t g_game_root_len=0;
 static bool g_game_root_ready=false;
 
 static bool CaptureGameRoot(HMODULE self) noexcept {
-    std::array<wchar_t,kWinPathCap> path{};
+    // Called once during process attach. Use the unpublished root buffer directly.
+    // A local 64 KiB array can be inlined into DllMain even for thread attach.
+    auto& path=g_game_root;
     const DWORD n=GetModuleFileNameW(self,path.data(),DWORD(path.size()));
     if(n==0 || n>=path.size())return false;
     std::size_t slash=std::wstring_view(path.data(),n).find_last_of(L"\\/");
@@ -200,7 +202,6 @@ static bool CaptureGameRoot(HMODULE self) noexcept {
     // Preserve a drive root (e.g. C:\\) but otherwise omit the trailing separator.
     std::size_t rootLen=(slash==2 && n>=3 && path[1]==L':')?3:slash;
     if(rootLen==0 || rootLen>=g_game_root.size())return false;
-    std::wmemcpy(g_game_root.data(),path.data(),rootLen);
     g_game_root[rootLen]=0;g_game_root_len=rootLen;g_game_root_ready=true;return true;
 }
 static bool GamePath(const wchar_t* relative,std::array<wchar_t,kWinPathCap>& out) noexcept {
@@ -394,7 +395,7 @@ extern "C" void __fastcall edf6mlCriPrepare(void*,EdfWString* wstr,void* pR8) no
     auto* text=WstrData(wstr);if(!text)return;const std::wstring_view original(text,wstr->size);if(!SafeCriPath(original))return;
     CriScratchLease lease;if(!lease)return;auto* candidate=lease.p->path.data();const auto cap=lease.p->path.size();
     if(ProfileHasMission()&&TryConfiglessPreparedShadow(wstr,flags,candidate,cap))return;
-    if(ProfileHasMission()&&TryMissionScope(wstr,flags,candidate,cap))return;
+    if(g_mission_runtime_present&&ProfileHasMission()&&TryMissionScope(wstr,flags,candidate,cap))return;
     if(const auto* routed=g_routes.ResolveCri(original)){
         if(!g_native_wstring_assign||routed->size()+1>cap)return;
         std::wmemcpy(candidate,routed->data(),routed->size());candidate[routed->size()]=0;
@@ -1401,7 +1402,8 @@ static bool InstallRuntimeHooks(HMODULE edf){
     if(!tx.AbsoluteJump(base+kCriOpenRva,reinterpret_cast<const void*>(&ASMedf6mlCriEntry),kCriPrologue))return false;
     // Long lists of game modes scroll instead of sliding under the title band.
     // Only a display aid: another plugin already at this site is not an error.
-    if(std::memcmp(base+edf6ml::dialoglist::kHookRva,kDialogListPrologue.data(),kDialogListPrologue.size())!=0)Log("dialog-list: site already changed, long lists keep the native layout");
+    if(!missionHooks)Log("dialog-list: SKIP no active managed missions");
+    else if(std::memcmp(base+edf6ml::dialoglist::kHookRva,kDialogListPrologue.data(),kDialogListPrologue.size())!=0)Log("dialog-list: site already changed, long lists keep the native layout");
     else{
         g_edf6ml_dialog_list_no_buttons=reinterpret_cast<std::uintptr_t>(base+edf6ml::dialoglist::kNoButtonsRva);
         g_edf6ml_dialog_list_has_buttons=reinterpret_cast<std::uintptr_t>(base+edf6ml::dialoglist::kHasButtonsRva);
@@ -1599,7 +1601,7 @@ static DWORD WINAPI BootstrapThread(void*){
     }
     g_boot.Stop();return 0;
 }
-static void StartBootstrap(HMODULE self){
+[[gnu::noinline]] static void StartBootstrap(HMODULE self){
     if(!CaptureGameRoot(self)){g_boot.Fail();return;}
     if(g_boot.state()==BootstrapState::NotStarted)g_boot.BeginWaiting();
     // Expected EDF6 load order: EDF.dll is already mapped when the WinMM proxy

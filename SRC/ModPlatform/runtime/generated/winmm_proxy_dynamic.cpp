@@ -956,6 +956,11 @@ extern "C" bool edf6mlWinmmProxyInit() noexcept {
     CloseHandle(h);
     return true;
 }
+// x64 only. These two device queries are imported from WinMMBase.
+extern "C" __declspec(dllimport) UINT WINAPI waveInGetNumDevs(void);
+extern "C" __declspec(dllimport) UINT WINAPI waveOutGetNumDevs(void);
+static UINT WINAPI EarlyTimerUnavailable() noexcept { return 97u; } // TIMERR_NOCANDO
+static UINT WINAPI EarlySetTimerUnavailable() noexcept { return 0u; }
 extern "C" void* edf6mlWinmmProxyWaitTarget(unsigned ordinal) noexcept {
     if(ordinal==0u||ordinal>kProxyExportCount)ProxyFailFast(87u);
     const ULONGLONG start=GetTickCount64();
@@ -967,6 +972,30 @@ extern "C" void* edf6mlWinmmProxyWaitTarget(unsigned ordinal) noexcept {
             ProxyFailFast(1114u);
         }
         if(state==kProxyFailed)ProxyFailFast(1114u);
+        // Internal stub IDs, independent of the public PE ordinals.
+        // PROCESS_ATTACH can block the worker, so these imports must not
+        // depend on it. Do not cache the fallback in the published table.
+        if(state==kProxyStarting || state==kProxyUnstarted){
+            if(ordinal>=135 && ordinal<=139){
+                static constexpr const char* names[]={"timeBeginPeriod","timeEndPeriod",
+                    "timeGetDevCaps","timeGetSystemTime","timeGetTime"};
+                if(auto kernel=GetModuleHandleW(L"kernel32.dll")){
+                    if(auto proc=GetProcAddress(kernel,names[ordinal-135]))
+                        return reinterpret_cast<void*>(proc);
+                }
+                if(ordinal==139)return reinterpret_cast<void*>(&GetTickCount);
+                return reinterpret_cast<void*>(&EarlyTimerUnavailable);
+            }
+            if(ordinal==149)return reinterpret_cast<void*>(&waveInGetNumDevs);
+            if(ordinal==165)return reinterpret_cast<void*>(&waveOutGetNumDevs);
+            // Give an already running worker a short chance to publish.
+            // No timer can have been created through this proxy before
+            // publication. Report the WinMM failure result instead of
+            // terminating the process when a callback cannot be scheduled.
+            if((ordinal==140 || ordinal==141) && GetTickCount64()-start>=100)
+                return ordinal==140 ? reinterpret_cast<void*>(&EarlyTimerUnavailable)
+                                    : reinterpret_cast<void*>(&EarlySetTimerUnavailable);
+        }
         if((GetTickCount64()-start)>=kProxyWaitTimeoutMs)ProxyFailFast(258u);
         Sleep(1u);
     }

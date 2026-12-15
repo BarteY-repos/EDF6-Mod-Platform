@@ -1,0 +1,4 @@
+LIBRARY WINMMBASE.dll
+EXPORTS
+  waveInGetNumDevs
+  waveOutGetNumDevs
