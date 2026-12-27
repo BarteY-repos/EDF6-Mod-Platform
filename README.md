@@ -1,6 +1,12 @@
 # EDF6 Mod Platform
 
-**1.2.4 · Windows x64**
+**1.2.5 · Windows x64**
+
+## New in 1.2.5
+
+- A MissionBundle can bring its own music, sound effects and spoken lines with captions. Older versions leave them silent.
+- The name and description of a mission pack can be written for each language of the game.
+- A damaged file in `Mods/Patches` is skipped, and the other patches are still applied.
 
 ## Startup crash fixed in 1.2.4
 

@@ -22,6 +22,7 @@
 #include "edf6ml/core_api.hpp"
 #include "edf6ml/legacy_plugin_host.hpp"
 #include "edf6ml/managed_plan.hpp"
+#include "edf6ml/music_banks.hpp"
 #include "edf6ml/plugin_ownership_policy.hpp"
 #include "edf6ml/patcher_runtime_status.hpp"
 #include "edf6ml/mission_scope.hpp"
@@ -1122,6 +1123,394 @@ static bool LoadManagedPlanMetadata(bool includeLegacyModules,bool includeBundle
     Log("managed-plans OK modules=%llu patches=%llu legacy=%u bundle=%u",static_cast<unsigned long long>(g_isolated_module_plan.size()),static_cast<unsigned long long>(patches.size()),includeLegacyModules?1u:0u,includeBundleModules?1u:0u);return true;
 }
 
+// ---- Bundle music banks (see edf6ml/music_banks.hpp) -------------------------------------------------------------
+// RVAs for EDF.dll 678CCB46. Every site is checked to still call what it called in that build before any is changed.
+constexpr std::uintptr_t kMusicBankLoadRva=0x7AA440;      // (BankRef* out, wstring* path, type, flag, byte) -> bool
+constexpr std::uintptr_t kMusicCueIdRva=0x7AA150;         // (BankRef*, const char* cue) -> cue id or -1
+constexpr std::uintptr_t kMusicPlayNameRva=0x7AA7B0;      // (BankRef*, const char* cue, float, float, handle*, u64) -> bool
+constexpr std::uintptr_t kMusicPlayIdRva=0x7AA700;        // (BankRef*, PlayParams*, handle*, u64) -> bool
+constexpr std::uintptr_t kMusicNowIdRva=0x7A8920;         // (handle*) -> id of the cue playing on it
+constexpr std::uintptr_t kMusicBankReleaseRva=0x7AAD00;   // (BankRef*): the cache reference given back
+constexpr std::uintptr_t kMusicLoadSite=0x7B095C;         // SeManager constructor: the game's music bank
+constexpr std::uintptr_t kMusicReleaseSite=0x7B0DDA;      // SeManager destructor: the music bank given back
+constexpr std::uintptr_t kMusicNowSite=0x7B27E3;          // Bgm
+constexpr std::uintptr_t kMusicCueIdSites[]={0x7B27F8,0x7B2F3B,0x7B2E7B};   // Bgm, Bgm2, CrossFadeBgm2
+constexpr std::uintptr_t kMusicPlayNameSites[]={0x7B283D,0x7B162C};          // Bgm, CrossFadeBgm
+constexpr std::uintptr_t kMusicPlayIdSites[]={0x7B2F76,0x7B2EB5};            // Bgm2, CrossFadeBgm2
+constexpr std::uintptr_t kPresetByNameRva=0x7B16F0;       // (SeManager*, SePreset* out, const wchar_t* name, bool) -> known
+// PlaySe(name) of a mission (0x1B7F40 -> 0x7B2860, unplaced) and Object.PlaySe(name) (0x1C10F0 -> 0x7B2A80, placed).
+constexpr std::uintptr_t kPresetSites[]={0x7B289E,0x7B2AC2};
+constexpr std::ptrdiff_t kBankInNode=0x48;                // the SoundBank a preset points at lies here in a bank's cache node
+constexpr int kEffectBankFlag=1;     // as the game loads TIKYUUX_SE.ACB (0x7B21F9): the effects player, mono HCA voices only
+constexpr float kEffectReference=100.0f,kEffectCull=8.0f;   // metres at full volume; not started beyond 8 times that
+constexpr int kMusicBankType=0x4D;   // a type no cue lookup asks for (SE 0, voices and music 1, EDF 4.1's bank 0x41)
+// The flag the loader keeps at bank+0 picks the player a cue of the bank plays on (0x7ABBF0 -> 0x7AE0E0: 2 the music
+// player, anything else player 0, which plays the effects). The game loads its music bank with 2 (0x7B094A); the
+// loader itself does nothing else with it (0x7AA1E0 stores it, 0x7AE910 files the bank by address). 1.2.4-test.2 used
+// 1, the flag of EDF 4.1's effects bank: its cues started (log "music-bank play") on the effects player and were not
+// heard in the game (2026-12-20).
+constexpr int kMusicBankFlag=2;
+// CRI's own error messages, which this game build never shows (its callback 0x7AD140 hands them to an empty printf,
+// 0x526B0), go to this log while Bundle music is on.
+constexpr std::uintptr_t kCriErrSetCallbackRva=0x1082938;  // criErr_SetCallback(callback)
+constexpr std::uintptr_t kCriErrCallbackSlotRva=0x210EFE8; // the callback criErr_Notify (0x10827F8) calls
+constexpr std::uintptr_t kCriErrMessageRva=0x1082A24;      // (id, p1, p2) -> message, as the game's callback asks
+constexpr std::uint8_t kCriErrSetCallbackStart[]={0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x30,0x48,0x8B,0xD9};
+constexpr std::uint8_t kCriErrMessageStart[]={0x48,0x83,0xEC,0x38,0x4C,0x8D,0x0D};
+struct MusicBankRef { void* node; void* cache; };
+struct MusicGameString { const wchar_t* data; std::uint64_t spare; std::uint64_t size; std::uint64_t capacity; };
+struct MusicPlayParams { std::int32_t id; float volume; float pitch; std::int32_t pad; std::int64_t start_ms; std::int32_t a; std::int32_t b; };
+static_assert(sizeof(MusicPlayParams)==0x20);
+using MusicBankLoadFn=bool(__fastcall*)(MusicBankRef*,const MusicGameString*,int,int,std::uint64_t);
+using MusicCueIdFn=std::int32_t(__fastcall*)(MusicBankRef*,const char*);
+using MusicPlayNameFn=bool(__fastcall*)(MusicBankRef*,const char*,float,float,void*,std::uint64_t);
+using MusicPlayIdFn=bool(__fastcall*)(MusicBankRef*,const MusicPlayParams*,void*,std::uint64_t);
+using MusicNowIdFn=std::int32_t(__fastcall*)(void*);
+using MusicReleaseFn=void(__fastcall*)(MusicBankRef*);
+struct MusicBankSlot { MusicBankRef ref{}; std::wstring path; std::string logical; bool effects=false; };
+struct PresetCue { void* bank; std::int32_t cue; std::int32_t pad; };
+// What 0x7B3200 clears and 0x7B3840 fills from a SEPRESET row; five cues, one for each kind of ground.
+struct SePreset { float position[4]; float interior; float reference; float cull; std::uint8_t flag; std::uint8_t pad[3]; PresetCue cues[5]; float pitch; float volume; std::uint8_t tail[8]; };
+static_assert(sizeof(SePreset)==0x80&&offsetof(SePreset,cues)==0x20&&offsetof(SePreset,pitch)==0x70);
+using PresetByNameFn=bool(__fastcall*)(void*,SePreset*,const wchar_t*,bool);
+static std::vector<edf6ml::music::BankRow> g_music_rows,g_voice_rows;
+static std::unordered_map<std::string,edf6ml::music::VoiceCaption> g_voice_captions;
+static std::array<MusicBankSlot,edf6ml::music::kMaxBanks> g_music_banks{};
+static std::size_t g_music_bank_count=0;            // loaded banks (game thread: SeManager constructor / destructor)
+static std::int32_t g_music_now_bank=-1,g_music_now_raw=-1;   // a Bundle cue started on the music handle
+static std::atomic<long> g_music_plays{0};
+static edf6ml::hook::NearThunks g_music_thunks;
+using CriErrCallbackFn=void(__fastcall*)(const char*,std::uint32_t,std::uint32_t,std::uint32_t*);
+using CriErrSetCallbackFn=void(__fastcall*)(CriErrCallbackFn);
+using CriErrMessageFn=const char*(__fastcall*)(const char*,std::uint32_t,std::uint32_t);
+static CriErrCallbackFn g_cri_err_next=nullptr;
+static std::atomic<long> g_cri_err_lines{0};
+
+static void __fastcall CriErrorLog(const char* id,std::uint32_t p1,std::uint32_t p2,std::uint32_t* params){
+    const long n=++g_cri_err_lines;
+    if(n<=64){
+        const char* text=reinterpret_cast<CriErrMessageFn>(g_edf_base+kCriErrMessageRva)(id,p1,p2);
+        std::array<char,640> line{};std::snprintf(line.data(),line.size(),"cri %s",text?text:(id?id:"?"));
+        for(char& c:line)if(c=='\r'||c=='\n')c=' ';
+        Log("%s",line.data());
+    }else if(n==65)Log("cri: further messages not logged");
+    if(g_cri_err_next)g_cri_err_next(id,p1,p2,params);
+}
+// After CRI is up (the SeManager constructor runs after it): ours first, then whatever the game had set.
+static void LogCriErrors(){
+    if(!g_edf_base||g_cri_err_next||std::memcmp(g_edf_base+kCriErrSetCallbackRva,kCriErrSetCallbackStart,sizeof kCriErrSetCallbackStart)!=0||
+            std::memcmp(g_edf_base+kCriErrMessageRva,kCriErrMessageStart,sizeof kCriErrMessageStart)!=0){
+        if(g_cri_err_next==nullptr&&g_edf_base)Log("cri-errors not logged: CRI's error functions are not where this build has them");
+        return;
+    }
+    CriErrCallbackFn current=nullptr;std::memcpy(&current,g_edf_base+kCriErrCallbackSlotRva,sizeof current);
+    if(current==&CriErrorLog)return;
+    g_cri_err_next=current;
+    reinterpret_cast<CriErrSetCallbackFn>(g_edf_base+kCriErrSetCallbackRva)(&CriErrorLog);
+    Log("cri-errors logged (game callback %s)",current?"kept after ours":"none");
+}
+
+static void LoadMusicBankPlan(){
+    g_music_rows.clear();g_voice_rows.clear();g_voice_captions.clear();std::string text;
+    if(!ReadGameFile(L"Mods\\.edf6ml\\shadow\\MUSIC_BANKS_V1.tsv",text)){Log("music-banks none");return;}
+    std::vector<edf6ml::music::BankRow> rows;std::string error;
+    if(!edf6ml::music::ParsePlan(text,rows,&error)){Log("music-banks plan invalid (%s): Bundle music off",error.c_str());return;}
+    for(const auto& r:rows){
+        std::wstring rel;if(!Utf8Path("Mods/"+r.logical,rel)){Log("music-banks path not UTF-8: Bundle music off");return;}
+        std::array<wchar_t,kWinPathCap> full{};if(!GamePath(rel.c_str(),full)||!IsRegularFile(full.data())){Log("music-banks missing %s: Bundle music off",r.logical.c_str());return;}
+        std::string digest;if(!FileSha256Hex(std::filesystem::path(full.data()),digest)||digest!=r.sha256){Log("music-banks sha256 mismatch %s: Bundle music off",r.logical.c_str());return;}
+    }
+    for(auto& r:rows){if(!r.voice)g_music_rows.push_back(std::move(r));else if(!r.list)g_voice_rows.push_back(std::move(r));}
+    Log("music-banks plan OK banks=%llu voice-banks=%llu",static_cast<unsigned long long>(g_music_rows.size()),static_cast<unsigned long long>(g_voice_rows.size()));
+    if(!g_voice_rows.empty()){
+        std::string captions;
+        if(!ReadGameFile(L"Mods\\.edf6ml\\shadow\\VOICE_CAPTIONS_V1.tsv",captions)||!edf6ml::music::ParseCaptions(captions,g_voice_captions))Log("voice-captions plan missing or invalid: Bundle voices play without captions");
+        else Log("voice-captions plan OK lines=%llu",static_cast<unsigned long long>(g_voice_captions.size()));
+    }
+}
+// The Bundle banks load right after the game's music bank, through the same cached loader, with a path relative to the
+// game folder that no prefix rule rewrites (./Mods/...): the game's stream and CRI's own file system both open it as is.
+static void LoadMusicBanks(){
+    if(g_music_bank_count||!g_edf_base)return;
+    LogCriErrors();
+    const auto load=reinterpret_cast<MusicBankLoadFn>(g_edf_base+kMusicBankLoadRva);
+    for(const auto& r:g_music_rows){
+        if(g_music_bank_count>=g_music_banks.size())break;
+        auto& slot=g_music_banks[g_music_bank_count];
+        if(!Utf8Path("./Mods/"+r.logical,slot.path)){continue;}
+        for(auto& c:slot.path)if(c==L'\\')c=L'/';
+        const MusicGameString gs{slot.path.c_str(),0,slot.path.size(),slot.path.size()<8?8:slot.path.size()};
+        MusicBankRef ref{};
+        const bool ok=load(&ref,&gs,kMusicBankType,r.effects?kEffectBankFlag:kMusicBankFlag,0);
+        if(!ok||!ref.node||!ref.cache){Log("music-bank load FAIL %s (ok=%d)",r.logical.c_str(),ok?1:0);slot=MusicBankSlot{};continue;}
+        slot.ref=ref;slot.logical=r.logical;slot.effects=r.effects;++g_music_bank_count;
+        Log("%s-bank loaded %s",r.effects?"effect":"music",r.logical.c_str());
+    }
+}
+static bool __fastcall MusicLoadHook(MusicBankRef* out,const MusicGameString* path,int type,int flag,std::uint64_t extra){
+    const bool ok=reinterpret_cast<MusicBankLoadFn>(g_edf_base+kMusicBankLoadRva)(out,path,type,flag,extra);
+    LoadMusicBanks();
+    return ok;
+}
+static void __fastcall MusicReleaseHook(MusicBankRef* stock){
+    const auto release=reinterpret_cast<MusicReleaseFn>(g_edf_base+kMusicBankReleaseRva);
+    release(stock);
+    for(std::size_t i=0;i<g_music_bank_count;++i){if(g_music_banks[i].ref.cache)release(&g_music_banks[i].ref);g_music_banks[i]=MusicBankSlot{};}
+    if(g_music_bank_count)Log("music-banks released=%llu",static_cast<unsigned long long>(g_music_bank_count));
+    g_music_bank_count=0;g_music_now_bank=-1;g_music_now_raw=-1;
+}
+// The first Bundle bank of the kind that knows the cue, or -1. The game's bank is always asked first.
+static int MusicFindBank(const char* cue,std::int32_t& raw,bool effects=false){
+    const auto id=reinterpret_cast<MusicCueIdFn>(g_edf_base+kMusicCueIdRva);
+    for(std::size_t i=0;i<g_music_bank_count;++i){if(g_music_banks[i].effects!=effects)continue;const auto r=id(&g_music_banks[i].ref,cue);if(r!=-1&&edf6ml::music::Mappable(i,r)){raw=r;return int(i);}}
+    return -1;
+}
+static void MusicSaid(const char* how,const char* cue,int bank){
+    const long n=++g_music_plays;
+    if(n<=16||(n&(n-1))==0)Log("music-bank %s '%s' from %s (play %ld)",how,cue?cue:"?",g_music_banks[std::size_t(bank)].logical.c_str(),n);
+}
+static std::int32_t __fastcall MusicCueIdHook(MusicBankRef* stock,const char* cue){
+    const auto id=reinterpret_cast<MusicCueIdFn>(g_edf_base+kMusicCueIdRva);
+    const auto r=id(stock,cue);if(r!=-1||!cue)return r;
+    std::int32_t raw=-1;const int bank=MusicFindBank(cue,raw);
+    return bank<0?-1:edf6ml::music::MapId(std::size_t(bank),raw);
+}
+static bool __fastcall MusicPlayNameHook(MusicBankRef* stock,const char* cue,float volume,float pitch,void* handle,std::uint64_t extra){
+    const auto play=reinterpret_cast<MusicPlayNameFn>(g_edf_base+kMusicPlayNameRva);
+    if(cue&&g_music_bank_count&&reinterpret_cast<MusicCueIdFn>(g_edf_base+kMusicCueIdRva)(stock,cue)==-1){
+        std::int32_t raw=-1;const int bank=MusicFindBank(cue,raw);
+        if(bank>=0){
+            const bool ok=play(&g_music_banks[std::size_t(bank)].ref,cue,volume,pitch,handle,extra);
+            if(ok){g_music_now_bank=bank;g_music_now_raw=raw;MusicSaid("play",cue,bank);}
+            else Log("music-bank play FAIL '%s'",cue);
+            return ok;
+        }
+    }
+    const bool ok=play(stock,cue,volume,pitch,handle,extra);
+    if(ok){g_music_now_bank=-1;g_music_now_raw=-1;}
+    return ok;
+}
+static bool __fastcall MusicPlayIdHook(MusicBankRef* stock,const MusicPlayParams* params,void* handle,std::uint64_t extra){
+    const auto play=reinterpret_cast<MusicPlayIdFn>(g_edf_base+kMusicPlayIdRva);
+    if(params&&edf6ml::music::IsMapped(params->id)){
+        const auto bank=edf6ml::music::BankOf(params->id);if(bank>=g_music_bank_count)return false;
+        MusicPlayParams own=*params;own.id=edf6ml::music::RawOf(params->id);
+        const bool ok=play(&g_music_banks[bank].ref,&own,handle,extra);
+        if(ok){g_music_now_bank=int(bank);g_music_now_raw=own.id;MusicSaid("play-at",nullptr,int(bank));}
+        else Log("music-bank play-at FAIL id=%d",own.id);
+        return ok;
+    }
+    const bool ok=play(stock,params,handle,extra);
+    if(ok){g_music_now_bank=-1;g_music_now_raw=-1;}
+    return ok;
+}
+static std::int32_t __fastcall MusicNowIdHook(void* handle){
+    const auto now=reinterpret_cast<MusicNowIdFn>(g_edf_base+kMusicNowIdRva)(handle);
+    if(g_music_now_bank>=0&&now==g_music_now_raw)return edf6ml::music::MapId(std::size_t(g_music_now_bank),g_music_now_raw);
+    return now;
+}
+// The game first. A name it does not have leaves the preset empty (no bank) and the sound silent; then a Bundle's cue
+// of that name is put in, with the distances 0x7B3200 set for such a preset (full volume to 1000 m, heard to 4000 m)
+// brought down to those of a sound of the field.
+static bool __fastcall PresetByNameHook(void* manager,SePreset* out,const wchar_t* name,bool extra){
+    const bool known=reinterpret_cast<PresetByNameFn>(g_edf_base+kPresetByNameRva)(manager,out,name,extra);
+    std::array<char,65> cue{};std::int32_t raw=-1;
+    if(known||!out||out->cues[0].bank||!edf6ml::music::CueFromWide(name,cue))return known;
+    const int bank=MusicFindBank(cue.data(),raw,true);
+    if(bank<0)return known;
+    auto* owner=static_cast<std::uint8_t*>(g_music_banks[std::size_t(bank)].ref.node)+kBankInNode;
+    for(auto& c:out->cues)c={owner,raw,0};
+    out->reference=kEffectReference;out->cull=kEffectCull;
+    MusicSaid("effect",cue.data(),bank);
+    return true;
+}
+// ---- Bundle voice banks -------------------------------------------------------------------------------------------
+// 7B2500(SeManager, path, by_language) loads a bank and appends it to the list at SeManager+0xE0; Voice and the Talk
+// lines ask that list in order. 7044A0 drops the banks loaded with by_language=1 (7B2CD0) and loads those of the voice
+// language, at start-up and whenever the language changes. Ours follow its last load the same way: the game's lines
+// stay first, and each pass drops and loads ours with them. A bank that did not load leaves an empty entry nobody hears.
+constexpr std::uintptr_t kVoiceBankLoadRva=0x7B2500;
+constexpr std::uintptr_t kVoiceLastLoadSite=0x704C8F;        // tikyuu6_voice_dlc2.%LOCALE%.awb
+constexpr std::uintptr_t kVoiceCueIdSites[]={0x7B2B97,0x7B2C67};   // the two walks of the list: only listened to, for the log
+constexpr std::ptrdiff_t kVoiceListInManager=0xE0;
+using VoiceBankLoadFn=void(__fastcall*)(void*,const wchar_t*,std::uint8_t);
+struct VoiceListNode { VoiceListNode* next; VoiceListNode* prev; MusicBankRef ref; };
+static std::vector<std::pair<void*,std::string>> g_voice_nodes;   // cache node of a loaded bank, its path (game thread)
+static std::atomic<long> g_voice_plays{0};
+// What the sites called when ours went in: the game's functions, or the hooks a plugin put there.
+static VoiceBankLoadFn g_voice_load_next=nullptr;
+static std::array<MusicCueIdFn,std::size(kVoiceCueIdSites)> g_voice_cue_next{};
+static void __fastcall VoiceLastLoadHook(void* manager,const wchar_t* path,std::uint8_t by_language){
+    const auto load=reinterpret_cast<VoiceBankLoadFn>(g_edf_base+kVoiceBankLoadRva);
+    g_voice_load_next(manager,path,by_language);g_voice_nodes.clear();
+    LogCriErrors();
+    if(!manager)return;
+    for(const auto& r:g_voice_rows){
+        std::wstring own;if(!Utf8Path("./Mods/"+r.logical,own))continue;
+        for(auto& c:own)if(c==L'\\')c=L'/';
+        load(manager,own.c_str(),1);
+        const auto* head=*reinterpret_cast<VoiceListNode* const*>(static_cast<const std::uint8_t*>(manager)+kVoiceListInManager);
+        const auto* last=head?head->prev:nullptr;
+        if(!last||last==head||!last->ref.node||!last->ref.cache){Log("voice-bank load FAIL %s",r.logical.c_str());continue;}
+        g_voice_nodes.emplace_back(last->ref.node,r.logical);
+        Log("voice-bank loaded %s",r.logical.c_str());
+    }
+}
+template<std::size_t Site> static std::int32_t __fastcall VoiceCueIdHook(MusicBankRef* bank,const char* cue){
+    const auto id=g_voice_cue_next[Site](bank,cue);
+    if(id!=-1&&bank)for(const auto& n:g_voice_nodes)if(n.first==bank->node){
+        const long k=++g_voice_plays;if(k<=16||(k&(k-1))==0)Log("voice-bank play '%s' from %s (play %ld)",cue?cue:"?",n.second.c_str(),k);
+        break;
+    }
+    return id;
+}
+// The caption of a line, 7B17F0(SeManager, out, key): the row of EDF6_VOICETABLE.<text language>.SGO, or a text that
+// says the key is unknown. Only that answer is replaced, and only for a line a Bundle's bank has: the table, which other
+// mods change too, stays as it is, and its rows win. A line without a caption shows none, as the game does it.
+constexpr std::uintptr_t kVoiceCaptionRva=0x7B17F0;
+constexpr std::uintptr_t kVoiceCaptionSites[]={0x5DB6A7,0x5DB99F,0x5DD5C5};
+constexpr std::uintptr_t kVoiceCueSecondsRva=0x7A9F40;       // (BankRef*, cue id) -> seconds, as 7B1EB1 asks
+constexpr std::uintptr_t kTextLanguageRva=0x20B2B30;         // dword: 0 ja, 1 en, 2 kr, 3 cn, 4 sc
+constexpr std::uintptr_t kUnknownCaptionRva=0x17F0B50;
+struct GameWString {
+    union { wchar_t inline_text[8]; const wchar_t* heap; };std::uint64_t size;std::uint64_t capacity;
+    std::wstring_view view() const noexcept { return {capacity<8?inline_text:heap,static_cast<std::size_t>(size)}; }
+};
+struct VoiceCaptionRow { GameWString name; GameWString caption; float shown; float recording; };
+static_assert(sizeof(GameWString)==0x20&&offsetof(VoiceCaptionRow,shown)==0x40);
+using VoiceCaptionFn=VoiceCaptionRow*(__fastcall*)(void*,VoiceCaptionRow*,const GameWString*);
+using VoiceCueSecondsFn=float(__fastcall*)(MusicBankRef*,std::int32_t);
+static std::array<VoiceCaptionFn,std::size(kVoiceCaptionSites)> g_voice_caption_next{};
+static std::atomic<long> g_voice_captions_shown{0};
+// The captions looked up and not yet on screen. The game puts a caption into its list of messages (7D7660, called at
+// 7D9C21) with the scroll times ready; there a Bundle's one gets times that fit its recording.
+constexpr std::uintptr_t kCaptionInsertSite=0x7D9C21;
+constexpr std::uintptr_t kCaptionInsertRva=0x7D7660;
+struct CaptionMessage {
+    GameWString text;std::uint8_t unread[0x58];
+    std::uint8_t scrolls;std::uint8_t pad[3];float height;float start;float end;
+};
+static_assert(offsetof(CaptionMessage,scrolls)==0x78&&offsetof(CaptionMessage,end)==0x84);
+using CaptionInsertFn=void*(__fastcall*)(void*,void*,CaptionMessage*);
+static CaptionInsertFn g_caption_insert_next=nullptr;
+struct CaptionWaiting { std::array<wchar_t,edf6ml::music::kMaxCaptionUnits> text;std::size_t size;float recording;ULONGLONG since; };
+static SRWLOCK g_caption_waiting_lock=SRWLOCK_INIT;
+static std::array<CaptionWaiting,4> g_caption_waiting{};
+static std::size_t g_caption_waiting_next=0;
+static void CaptionWaits(std::wstring_view text,float recording) noexcept {
+    AcquireSRWLockExclusive(&g_caption_waiting_lock);
+    auto& w=g_caption_waiting[g_caption_waiting_next++%g_caption_waiting.size()];
+    std::copy(text.begin(),text.end(),w.text.begin());w.size=text.size();w.recording=recording;w.since=GetTickCount64();
+    ReleaseSRWLockExclusive(&g_caption_waiting_lock);
+}
+static void* __fastcall CaptionInsertHook(void* list,void* at,CaptionMessage* m){
+    if(m&&m->scrolls){
+        const auto shown=m->text.view();const ULONGLONG now=GetTickCount64();float recording=0;
+        AcquireSRWLockExclusive(&g_caption_waiting_lock);
+        for(auto& w:g_caption_waiting)   // the game puts one sign before and one after the text
+            if(w.size&&now-w.since<=500&&shown.size()==w.size+2&&shown.substr(1,w.size)==std::wstring_view(w.text.data(),w.size)){recording=w.recording;w.size=0;break;}
+        ReleaseSRWLockExclusive(&g_caption_waiting_lock);
+        const float start=m->start,end=m->end;
+        if(recording>0&&edf6ml::music::CaptionScroll(recording,m->height,m->start,m->end))
+            Log("voice-caption scroll %.1f-%.1f s instead of %.1f-%.1f s",static_cast<double>(m->start),static_cast<double>(m->end),static_cast<double>(start),static_cast<double>(end));
+    }
+    return g_caption_insert_next(list,at,m);
+}
+static void BundleCaption(void* manager,VoiceCaptionRow* out,const char* cue) noexcept {
+    if(!manager||!out||out->caption.view()!=reinterpret_cast<const wchar_t*>(g_edf_base+kUnknownCaptionRva))return;
+    const auto* head=*reinterpret_cast<VoiceListNode* const*>(static_cast<const std::uint8_t*>(manager)+kVoiceListInManager);
+    if(!head)return;
+    for(auto* n=head->next;n&&n!=head;n=n->next){
+        const auto id=reinterpret_cast<MusicCueIdFn>(g_edf_base+kMusicCueIdRva)(&n->ref,cue);if(id==-1)continue;
+        bool ours=false;for(const auto& v:g_voice_nodes)ours=ours||v.first==n->ref.node;
+        if(!ours)return;   // the first bank that has the line plays it
+        std::array<wchar_t,edf6ml::music::kMaxCaptionUnits> text{};int units=0;
+        if(const auto c=g_voice_captions.find(cue);c!=g_voice_captions.end()){
+            std::int32_t language=1;std::memcpy(&language,g_edf_base+kTextLanguageRva,sizeof language);
+            const auto& s=edf6ml::music::CaptionFor(c->second,language);
+            units=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),text.data(),static_cast<int>(text.size()));
+        }
+        const std::wstring_view shown=units>0?std::wstring_view(text.data(),static_cast<std::size_t>(units)):std::wstring_view(L"***no_subtitle***");
+        (void)g_native_wstring_assign(&out->name,L"",0);
+        (void)g_native_wstring_assign(&out->caption,shown.data(),shown.size());
+        out->shown=units>0?edf6ml::music::CaptionSeconds(shown):0.0f;
+        out->recording=reinterpret_cast<VoiceCueSecondsFn>(g_edf_base+kVoiceCueSecondsRva)(&n->ref,id);
+        if(units>0)CaptionWaits(shown,out->recording);
+        const long k=++g_voice_captions_shown;if(k<=16||(k&(k-1))==0)Log("voice-caption '%s' %s, recording %.1f s",cue,units>0?"shown":"none",static_cast<double>(out->recording));
+        return;
+    }
+}
+template<std::size_t Site> static VoiceCaptionRow* __fastcall VoiceCaptionHook(void* manager,VoiceCaptionRow* out,const GameWString* key){
+    std::array<char,65> cue{};bool plain=false;
+    if(key&&key->size<=64){const std::wstring k(key->view());plain=edf6ml::music::CueFromWide(k.c_str(),cue);}
+    auto* row=g_voice_caption_next[Site](manager,out,key);
+    if(plain)BundleCaption(manager,out,cue.data());
+    return row;
+}
+// All three or none.
+static bool InstallVoiceCaptionHooks(std::uint8_t* base,edf6ml::hook::Transaction& tx){
+    using edf6ml::hook::CallTarget;
+    constexpr wchar_t unknown[]=L"\uff0a\uff0a\u4e0d\u660e\u306a\u518d\u751f\u30ad\u30fc\uff0a\uff0a";
+    const void* const hooks[]={reinterpret_cast<const void*>(&VoiceCaptionHook<0>),reinterpret_cast<const void*>(&VoiceCaptionHook<1>),reinterpret_cast<const void*>(&VoiceCaptionHook<2>)};
+    static_assert(std::size(hooks)==std::size(kVoiceCaptionSites));
+    bool sites=std::memcmp(base+kUnknownCaptionRva,unknown,sizeof unknown)==0;
+    for(auto s:kVoiceCaptionSites)sites=sites&&CallTarget(base+s);
+    if(!sites){Log("voice-captions SKIP: the game's caption lookup is not where this build has it");return true;}
+    for(std::size_t i=0;i<std::size(hooks);++i){
+        const auto* next=CallTarget(base+kVoiceCaptionSites[i]);
+        g_voice_caption_next[i]=reinterpret_cast<VoiceCaptionFn>(reinterpret_cast<std::uintptr_t>(next));
+        if(!tx.RedirectCall(base+kVoiceCaptionSites[i],next,hooks[i],g_music_thunks)){Log("voice-captions hook install FAIL");return false;}
+    }
+    if(CallTarget(base+kCaptionInsertSite)!=base+kCaptionInsertRva)Log("voice-captions: long ones scroll as the game has it, its message list is not where this build has it");
+    else{
+        g_caption_insert_next=reinterpret_cast<CaptionInsertFn>(base+kCaptionInsertRva);
+        if(!tx.RedirectCall(base+kCaptionInsertSite,base+kCaptionInsertRva,reinterpret_cast<const void*>(&CaptionInsertHook),g_music_thunks)){Log("voice-captions hook install FAIL");return false;}
+    }
+    Log("voice-captions hooks PASS lines=%llu",static_cast<unsigned long long>(g_voice_captions.size()));
+    return true;
+}
+// On top of whatever a plugin put at these sites, so a plugin's own voice banks and a Bundle's work together.
+static bool InstallVoiceBankHooks(std::uint8_t* base,edf6ml::hook::Transaction& tx){
+    if(g_voice_rows.empty())return true;
+    using edf6ml::hook::CallTarget;
+    const auto* load=CallTarget(base+kVoiceLastLoadSite);
+    if(!load){Log("voice-banks SKIP: the voice load is no longer a call; Bundle voices off");g_voice_rows.clear();return true;}
+    g_voice_load_next=reinterpret_cast<VoiceBankLoadFn>(reinterpret_cast<std::uintptr_t>(load));
+    if(!tx.RedirectCall(base+kVoiceLastLoadSite,load,reinterpret_cast<const void*>(&VoiceLastLoadHook),g_music_thunks)){Log("voice-banks hook install FAIL");return false;}
+    const void* const hooks[]={reinterpret_cast<const void*>(&VoiceCueIdHook<0>),reinterpret_cast<const void*>(&VoiceCueIdHook<1>)};
+    static_assert(std::size(hooks)==std::size(kVoiceCueIdSites));
+    int listened=0;
+    for(std::size_t i=0;i<std::size(hooks);++i)if(const auto* next=CallTarget(base+kVoiceCueIdSites[i])){
+        g_voice_cue_next[i]=reinterpret_cast<MusicCueIdFn>(reinterpret_cast<std::uintptr_t>(next));
+        if(!tx.RedirectCall(base+kVoiceCueIdSites[i],next,hooks[i],g_music_thunks)){Log("voice-banks hook install FAIL");return false;}
+        ++listened;
+    }
+    Log("voice-banks hooks PASS banks=%llu logged walks=%d after %s",static_cast<unsigned long long>(g_voice_rows.size()),listened,load==base+kVoiceBankLoadRva?"the game's load":"a plugin's hook");
+    return InstallVoiceCaptionHooks(base,tx);
+}
+// All sites or none: a site another mod already changed leaves the game's music as it is.
+static bool InstallMusicBankHooks(std::uint8_t* base,edf6ml::hook::Transaction& tx){
+    if(g_music_rows.empty())return true;
+    using edf6ml::hook::CallTargets;
+    bool sites=CallTargets(base+kMusicLoadSite,base+kMusicBankLoadRva)&&CallTargets(base+kMusicReleaseSite,base+kMusicBankReleaseRva)&&CallTargets(base+kMusicNowSite,base+kMusicNowIdRva);
+    for(auto s:kMusicCueIdSites)sites=sites&&CallTargets(base+s,base+kMusicCueIdRva);
+    for(auto s:kMusicPlayNameSites)sites=sites&&CallTargets(base+s,base+kMusicPlayNameRva);
+    for(auto s:kMusicPlayIdSites)sites=sites&&CallTargets(base+s,base+kMusicPlayIdRva);
+    for(auto s:kPresetSites)sites=sites&&CallTargets(base+s,base+kPresetByNameRva);
+    if(!sites){Log("music-banks SKIP: a sound call site is already changed by another mod; Bundle music off");g_music_rows.clear();return true;}
+    auto at=[&](std::uintptr_t site,std::uintptr_t target,const void* hook){return tx.RedirectCall(base+site,base+target,hook,g_music_thunks);};
+    bool ok=at(kMusicLoadSite,kMusicBankLoadRva,reinterpret_cast<const void*>(&MusicLoadHook))&&
+            at(kMusicReleaseSite,kMusicBankReleaseRva,reinterpret_cast<const void*>(&MusicReleaseHook))&&
+            at(kMusicNowSite,kMusicNowIdRva,reinterpret_cast<const void*>(&MusicNowIdHook));
+    for(auto s:kMusicCueIdSites)ok=ok&&at(s,kMusicCueIdRva,reinterpret_cast<const void*>(&MusicCueIdHook));
+    for(auto s:kMusicPlayNameSites)ok=ok&&at(s,kMusicPlayNameRva,reinterpret_cast<const void*>(&MusicPlayNameHook));
+    for(auto s:kMusicPlayIdSites)ok=ok&&at(s,kMusicPlayIdRva,reinterpret_cast<const void*>(&MusicPlayIdHook));
+    for(auto s:kPresetSites)ok=ok&&at(s,kPresetByNameRva,reinterpret_cast<const void*>(&PresetByNameHook));
+    if(!ok){Log("music-banks hook install FAIL");return false;}
+    Log("music-banks hooks PASS sites=12 banks=%llu",static_cast<unsigned long long>(g_music_rows.size()));
+    return true;
+}
+
 static bool RunNativeCorePreparation() noexcept {
     if(g_core_module){
         Log("native-core already loaded");
@@ -1476,6 +1865,9 @@ static bool InstallRuntimeHooks(HMODULE edf){
     // the staged detours back on any bundle-plugin failure.
     if(ProfileHasLegacy()&&!LoadLegacyModules()){g_runtime_install_requires_abort=true;return false;}
     if((ProfileHasLegacy()||ProfileHasMission())&&!LoadIsolatedModules()){g_runtime_install_requires_abort=true;return false;}
+    // Sound sites after the plugins: a plugin that wants one checks that it still calls the game's function, and a required
+    // plugin that finds ours there instead would end the start of the game.
+    if(!InstallMusicBankHooks(base,tx)||!InstallVoiceBankHooks(base,tx)){g_runtime_install_requires_abort=true;return false;}
     tx.Commit();
     if(missionHooks){mppp::lobby::runtime::SetResetObserver(&SessionResetLobbyState);mppp::lobby::runtime::SetHostObserver(&SessionObserveHostOwnership);mppp::lobby::runtime::SetPackTranslator(&SessionTranslateLocalPublishedPack);mppp::lobby::runtime::SetPackCommitObserver(&ObserveCommittedMissionSlot);}
     g_runtime_install_requires_abort=false;
@@ -1568,6 +1960,7 @@ extern "C" void __fastcall edf6mlOnBootPrepare() noexcept {
     }
     if(ProfileHasLegacy()||ProfileHasMission())managedPlansOk=LoadManagedPlanMetadata(ProfileHasLegacy(),ProfileHasMission());
     else g_isolated_module_plan.clear();
+    if(ProfileHasMission())LoadMusicBankPlan();else g_music_rows.clear();
     Log("prehook-state index=%s mission-meta=%s configless-meta=%s session-meta=%s managed-plans=%s",indexOk?"OK":"FAIL",missionOk?"OK":"FAIL",configOk?"OK":"FAIL",sessionOk?"OK":"FAIL",managedPlansOk?"OK":"FAIL");
     if(!indexOk||!missionOk||!configOk||!sessionOk||!managedPlansOk){Log("published metadata validation FAIL -> fail-closed");g_boot.Fail();return;}
     if(!InstallRuntimeHooks(edf)){

@@ -40,10 +40,21 @@ struct LegacyImport{bool enabled=false;std::string mission_root;std::vector<Lega
 struct DropRange{double first,last;std::optional<double>width;};
 struct DifficultyLimits{std::optional<DropRange>weapon_drop;std::optional<std::pair<double,double>>weapon_limit,armor_limit;std::optional<double>enemy_hp,enemy_attack;};
 using ModeLimits=std::array<DifficultyLimits,5>;
-struct Pack{std::string id,name,root,description;int preferred=-1;int parity=-1;ModeConfig mode;std::string mode_template;LegacyImport legacy;std::optional<ModeLimits>limits;std::string limits_json;};
+struct PackText{std::string name,desc;};
+struct Pack{std::map<std::string,PackText>localized;std::string id,name,root,description;int preferred=-1;int parity=-1;ModeConfig mode;std::string mode_template;LegacyImport legacy;std::optional<ModeLimits>limits;std::string limits_json;};
 struct Dependency{std::string id,path,sha;bool required=true;};
 struct EmbeddedPackage{std::string id,path;bool required=true;};
 struct RuntimePlugin{std::string bundle_id,path,sha256;fs::path absolute;};
+// A Bundle's own music bank (music/*.acb): Mod Platform loads it beside the game's music bank at start-up
+// and answers Bgm() for cue names the game's bank does not have. logical is the path under Mods.
+// "effect_banks" (effects/*.acb) are the same for PlaySe(): names the game's SEPRESET.SGO does not have.
+// "voice_banks" (voices/*.awb, each with its <name>_LIST.AWE beside it) hold spoken lines: Mod Platform adds them to the
+// game's own list of voice banks. The list file is a row of its own here, so its bytes count like the bank's.
+// captions of a voice bank: line name -> language (JA EN KR CN SC) -> text. EN also serves a language without its own.
+struct MusicBank{std::string bundle_id,path,sha256,logical;fs::path absolute;std::map<std::string,std::map<std::string,std::string>>captions;};
+constexpr std::size_t kMaxVoiceCaptionBytes=2000;
+constexpr std::size_t kMaxMusicBanksPerBundle=16;
+constexpr std::uintmax_t kMaxMusicBankBytes=64ull*1024*1024;
 // The DLL of a bundle differs from the checksum in its bundle.json. Interactive callers may ask the player and
 // then call accept_plugin_hash; everybody else treats it as any other preparation error.
 struct PluginHashMismatch:std::runtime_error{
@@ -51,13 +62,13 @@ struct PluginHashMismatch:std::runtime_error{
     PluginHashMismatch(std::string id,std::string name,std::string rel,std::string pin,std::string now,fs::path json,fs::path dll):
         std::runtime_error("MissionBundle runtime plugin sha256 mismatch: "+rel),bundle_id(std::move(id)),bundle_name(std::move(name)),path(std::move(rel)),pinned(std::move(pin)),actual(std::move(now)),manifest(std::move(json)),absolute(std::move(dll)){}
 };
-struct Bundle{fs::path dir;std::string folder,id,name,version,override_rel;std::vector<Pack>packs;std::vector<Dependency>dependencies;std::vector<EmbeddedPackage>embedded_packages;std::vector<RuntimePlugin>runtime_plugins;};
+struct Bundle{fs::path dir;std::string folder,id,name,version,override_rel;std::vector<Pack>packs;std::vector<Dependency>dependencies;std::vector<EmbeddedPackage>embedded_packages;std::vector<RuntimePlugin>runtime_plugins;std::vector<MusicBank>music_banks;};
 struct Allocation{const Bundle*b{};const Pack*p{};int slot=-1;fs::path provider;bool authored=false;std::string view_rel,logical_key;Allocation()=default;Allocation(const Bundle*bb,const Pack*pp,int s,fs::path pr={},bool au=false,std::string vr={},std::string key={}):b(bb),p(pp),slot(s),provider(std::move(pr)),authored(au),view_rel(std::move(vr)),logical_key(std::move(key)){} };
 struct LegacyLoosePack{int slot=-1;fs::path dir;std::string rel;std::vector<std::string>metadata_rel;};
 struct FileRoute{int slot=-1;char scope='P';std::string tail;fs::path target;};
 struct SemanticOverlay{std::string target,rel,sha256;fs::path path;};
 struct ThumbnailClaim;
-struct Result{std::string generation,bundle_set_sha256,active_map,provider_map,entitlement_policy,mode_list,registry_json;std::vector<Allocation>allocations;std::vector<LegacyLoosePack>legacy_loose;std::size_t hakken_loose{},metadata_hits{},metadata_misses{};std::vector<FileRoute>file_routes;std::vector<std::string>dependency_paths;std::vector<SemanticOverlay>semantic_overlays;std::vector<ThumbnailClaim>thumbnails;std::vector<RuntimePlugin>runtime_plugins;Array bundle_fingerprints,allocation_identities,session_content;};
+struct Result{std::string generation,bundle_set_sha256,active_map,provider_map,entitlement_policy,mode_list,registry_json;std::vector<Allocation>allocations;std::vector<LegacyLoosePack>legacy_loose;std::size_t hakken_loose{},metadata_hits{},metadata_misses{};std::vector<FileRoute>file_routes;std::vector<std::string>dependency_paths;std::vector<SemanticOverlay>semantic_overlays;std::vector<ThumbnailClaim>thumbnails;std::vector<RuntimePlugin>runtime_plugins;std::vector<MusicBank>music_banks;Array bundle_fingerprints,allocation_identities,session_content;};
 inline constexpr std::string_view kVanillaParityTemplate="vanilla_by_parity";
 inline constexpr std::string_view kEntitlementBaseOwned="BASE_OWNED";
 inline constexpr std::string_view kEntitlementLegacyParity="LEGACY_PARITY";
@@ -334,6 +345,7 @@ inline Object pack_session_fingerprint_record(const Bundle&b,const Pack&p,const 
     Array pluginHashes;
     for(const auto&plugin:b.runtime_plugins){Object item;item["path"]=fold(plugin.path);item["sha256"]=plugin.sha256;pluginHashes.emplace_back(Value(std::move(item)));}
     effective["runtime_plugins"]=std::move(pluginHashes);
+    if(!b.music_banks.empty()){Array bankHashes;for(const auto&bank:b.music_banks){Object item;item["path"]=fold(bank.path);item["sha256"]=bank.sha256;if(!bank.captions.empty()){Object lines;for(const auto&[line,texts]:bank.captions){Object t;for(const auto&[loc,text]:texts)t[loc]=text;lines[line]=Value(std::move(t));}item["captions"]=Value(std::move(lines));}bankHashes.emplace_back(Value(std::move(item)));}effective["music_banks"]=std::move(bankHashes);}
     Array deps;
     for(const auto&dep:b.dependencies){
         const auto path=mods/path_from_utf8(dep.path);
@@ -373,6 +385,8 @@ inline void accept_plugin_hash(const PluginHashMismatch&m){
     }
     throw std::runtime_error("cannot update the plugin checksum in bundle.json: "+m.bundle_id);
 }
+inline std::map<std::string,PackText> pack_localized(const Value&v,const std::string&id);
+inline std::map<std::string,std::map<std::string,std::string>> voice_captions(const Value&row,const std::string&id);
 inline std::vector<Bundle> discover(const fs::path&mods){std::vector<Bundle>out;auto root=mods/"MissionBundles";if(!fs::exists(root))return out;if(!fs::is_directory(root)||linkish(root)||!within(root,mods))throw std::runtime_error("MissionBundles root invalid/escaping Mods");std::set<std::string>ids;for(const auto&e:fs::directory_iterator(root)){if(!e.is_directory()||e.path().filename()=="_runtime")continue;auto mp=e.path()/"bundle.json";if(!fs::is_regular_file(mp))continue;if(linkish(e.path())||!within(e.path(),root))throw std::runtime_error("MissionBundle root link/junction/escape refused: "+e.path().string());validate_tree(e.path());auto d=read_json(mp);if(!d.is_object())throw std::runtime_error("bundle.json not object");auto fmt=d.string_or("format",std::string(kManifest));if(fmt!=kManifest&&fmt!="1")throw std::runtime_error("unsupported MissionBundle format");Bundle b;b.dir=fs::absolute(e.path());b.folder=path_utf8(e.path().filename());b.id=d.string_or("id");b.name=d.string_or("name");b.version=d.string_or("version","0");if(!idok(b.id)||b.name.empty()||b.version.empty())throw std::runtime_error("invalid MissionBundle identity: "+b.folder);if(!ids.insert(b.id).second)throw std::runtime_error("duplicate MissionBundle id: "+b.id);if(auto*x=d.get("override");x&&x->is_str())b.override_rel=safe_rel(x->str());else if(fs::is_directory(b.dir/"override"))b.override_rel="override";for(char c:b.folder){auto u=static_cast<unsigned char>(c);if(u<0x20||u==0x7f)throw std::runtime_error("control char in MissionBundle folder name");}if(auto*da=d.get("dependencies")){if(!da->is_array())throw std::runtime_error("MissionBundle dependencies not array: "+b.id);std::set<std::string>dids;for(auto&dv:da->array()){if(!dv.is_object())throw std::runtime_error("MissionBundle dependency not object: "+b.id);Dependency dep;dep.id=dv.string_or("id");if(!idok(dep.id)||!dids.insert(dep.id).second)throw std::runtime_error("invalid/duplicate MissionBundle dependency id: "+dep.id);if(dv.string_or("scope","global")!="global")throw std::runtime_error("unsupported MissionBundle dependency scope: "+dep.id);dep.path=safe_rel(dv.string_or("path"));dep.required=dv.bool_or("required",true);dep.sha=fold(dv.string_or("sha256"));if(!dep.sha.empty()&&!shaok(dep.sha))throw std::runtime_error("bad MissionBundle dependency SHA: "+dep.id);b.dependencies.push_back(std::move(dep));}}if(auto*ea=d.get("embedded_packages")){if(!ea->is_array())throw std::runtime_error("MissionBundle embedded_packages not array: "+b.id);std::set<std::string>eids,epaths;for(const auto&ev:ea->array()){if(!ev.is_object())throw std::runtime_error("MissionBundle embedded package not object: "+b.id);EmbeddedPackage ep;ep.id=ev.string_or("id");ep.path=safe_rel(ev.string_or("path"));ep.required=ev.bool_or("required",true);if(!idok(ep.id)||!eids.insert(ep.id).second)throw std::runtime_error("invalid/duplicate MissionBundle embedded package id: "+ep.id);if(!epaths.insert(fold(ep.path)).second)throw std::runtime_error("duplicate MissionBundle embedded package path: "+ep.path);if(!ep.required)throw std::runtime_error("optional MissionBundle embedded packages are not supported: "+ep.id);auto er=b.dir/path_from_utf8(ep.path);if(!fs::is_directory(er)||linkish(er)||!within(er,b.dir))throw std::runtime_error("MissionBundle embedded package root missing/unsafe: "+ep.path);auto em=er/"mod.json";if(!fs::is_regular_file(em)||linkish(em)||!within(em,er))throw std::runtime_error("MissionBundle embedded package mod.json missing/unsafe: "+ep.id);auto ed=read_json(em);if(!ed.is_object())throw std::runtime_error("MissionBundle embedded package manifest invalid: "+ep.id);auto mid=ed.string_or("id",ed.string_or("provider_id"));if(mid!=ep.id)throw std::runtime_error("MissionBundle embedded package id mismatch: "+ep.id);b.embedded_packages.push_back(std::move(ep));}}if(auto*rp=d.get("runtime_plugins")){
     if(!rp->is_array()||rp->array().size()>64)throw std::runtime_error("MissionBundle runtime_plugins must be array of <=64 DLLs: "+b.id);
     std::set<std::string> paths;
@@ -394,7 +408,43 @@ inline std::vector<Bundle> discover(const fs::path&mods){std::vector<Bundle>out;
             throw PluginHashMismatch(b.id,b.name,rel,digest,actual,fs::absolute(mp),fs::absolute(path));
         b.runtime_plugins.push_back({b.id,rel,digest,fs::absolute(path)});
     }
-}auto*pa=d.get("packs");if(!pa||!pa->is_array()||pa->array().empty())throw std::runtime_error("MissionBundle packs missing: "+b.id);std::set<std::string>pids;for(auto&v:pa->array()){if(!v.is_object())throw std::runtime_error("MissionBundle pack not object");Pack p;p.id=v.string_or("id");p.name=v.string_or("name",p.id);if(auto*de=v.get("description")){if(!de->is_str())throw std::runtime_error("MissionBundle pack description must be a string: "+b.id+"/"+p.id);p.description=de->str();}p.root=safe_rel(v.string_or("root",p.id));if(!idok(p.id)||!pids.insert(p.id).second)throw std::runtime_error("invalid/duplicate pack id: "+p.id);if(auto*x=v.get("preferred_slot"))p.preferred=manifest_slot(*x,b.id+"/"+p.id+".preferred_slot");auto parity=v.string_or("slot_parity");if(parity=="odd")p.parity=1;else if(parity=="even")p.parity=0;else if(!parity.empty())throw std::runtime_error("bad slot parity");if(p.preferred!=-1&&(p.preferred<3||p.preferred>99))throw std::runtime_error("preferred slot OOB");if(p.preferred!=-1){int q=p.preferred&1;if(p.parity!=-1&&p.parity!=q)throw std::runtime_error("preferred/parity conflict");p.parity=q;}if(auto*m=v.get("mode_config")){if(!m->is_object())throw std::runtime_error("mode_config not object");p.mode.path=safe_rel(m->string_or("path"));auto*source=m->get("source_slot");if(!source)throw std::runtime_error("mode source slot missing");p.mode.source=manifest_slot(*source,b.id+"/"+p.id+".mode_config.source_slot");p.mode.sha=fold(m->string_or("sha256"));if(p.mode.source<3||p.mode.source>99)throw std::runtime_error("mode source slot OOB");int q=p.mode.source&1;if(p.parity!=-1&&p.parity!=q)throw std::runtime_error("mode source parity conflict");p.parity=q;}if(auto*mt=v.get("mode_template")){if(!mt->is_str())throw std::runtime_error("mode_template not string");p.mode_template=mt->str();if(p.mode_template!=kVanillaParityTemplate)throw std::runtime_error("unsupported mode_template: "+p.mode_template);if(!p.mode.path.empty())throw std::runtime_error("mode_template and mode_config are mutually exclusive");}if(auto*ml=v.get("mode_limits")){if(!uses_vanilla_parity_template(p)||v.get("legacy_import"))throw std::runtime_error("mode_limits needs mode_template "+std::string(kVanillaParityTemplate)+": "+b.id+"/"+p.id);p.limits=parse_mode_limits(*ml,b.id+"/"+p.id);p.limits_json=json::canonical(*ml);}if(auto*li=v.get("legacy_import")){if(!li->is_object())throw std::runtime_error("legacy_import not object");p.legacy.enabled=true;p.legacy.mission_root=safe_rel(li->string_or("mission_root"));auto*va=li->get("variants");if(!va||!va->is_array()||va->array().empty()||va->array().size()>2)throw std::runtime_error("legacy_import variants missing/invalid");std::set<std::string> modes;for(const auto&x:va->array()){if(!x.is_object())throw std::runtime_error("legacy_import variant not object");LegacyVariant lv;lv.mode=x.string_or("mode");for(auto&c:lv.mode)c=char(std::toupper(static_cast<unsigned char>(c)));if(lv.mode!="OFFLINE"&&lv.mode!="ONLINE")throw std::runtime_error("legacy_import mode invalid");if(!modes.insert(lv.mode).second)throw std::runtime_error("legacy_import duplicate mode");lv.list=safe_rel(x.string_or("list"));lv.image=safe_rel(x.string_or("image"));auto*ta=x.get("txt");if(!ta||!ta->is_array()||ta->array().empty())throw std::runtime_error("legacy_import TXT list missing");for(const auto&t:ta->array()){if(!t.is_object())throw std::runtime_error("legacy_import TXT row invalid");auto loc=t.string_or("locale");for(auto&c:loc)c=char(std::toupper(static_cast<unsigned char>(c)));if(loc.size()!=2||!lv.txt.emplace(loc,safe_rel(t.string_or("path"))).second)throw std::runtime_error("legacy_import TXT locale invalid/duplicate");}if(auto*disp=x.get("display")){if(!disp->is_object())throw std::runtime_error("legacy_import display not object");for(const auto&[lk,dv]:disp->object()){auto loc=lk;for(auto&c:loc)c=char(std::toupper(static_cast<unsigned char>(c)));if(loc.size()!=2||!dv.is_object())throw std::runtime_error("legacy_import display locale invalid");LegacyDisplay dd{dv.string_or("name"),dv.string_or("description")};if(dd.name.empty()||dd.desc.empty()||!lv.display.emplace(loc,std::move(dd)).second)throw std::runtime_error("legacy_import display missing/duplicate");}}p.legacy.variants.push_back(std::move(lv));}}auto pr=b.dir/path_from_utf8(p.root);if(!fs::is_directory(pr)||linkish(pr)||!within(pr,b.dir))throw std::runtime_error("pack root missing/unsafe: "+p.root);if(!p.legacy.enabled){auto missions=pr/"missions";if(!fs::is_directory(missions))throw std::runtime_error("missions root missing: "+p.root);for(auto&m:fs::directory_iterator(missions))if(m.is_directory()){auto n=path_utf8(m.path().filename());if(!authored_mission_idok(n))continue;if(!fs::is_regular_file(m.path()/"MISSION.AC")||!fs::is_regular_file(m.path()/"MISSION.RMPA"))throw std::runtime_error("mission payload missing: "+n);}}if(fs::is_regular_file(pr/"pack.json")){auto pd=read_json(pr/"pack.json");if(!pd.is_object())throw std::runtime_error("pack.json not object: "+p.id);auto declared=pd.string_or("id");if(!declared.empty()&&declared!=p.id)throw std::runtime_error("pack.json id mismatch: "+p.id);}if(!p.mode.path.empty()){auto mc=pr/path_from_utf8(p.mode.path);if(!fs::is_regular_file(mc))throw std::runtime_error("mode config missing");if(!p.mode.sha.empty()&&p.mode.sha!=sha_bytes(read_bytes(mc)))throw std::runtime_error("mode config SHA mismatch");}if(p.legacy.enabled){if(p.mode.path.empty())throw std::runtime_error("legacy_import requires mode_config");auto mr=pr/path_from_utf8(p.legacy.mission_root);if(!fs::is_directory(mr)||linkish(mr)||!within(mr,pr))throw std::runtime_error("legacy_import mission root missing/unsafe");for(const auto&lv:p.legacy.variants){for(const auto&rel:{lv.list,lv.image}){auto q=pr/path_from_utf8(rel);if(!fs::is_regular_file(q)||linkish(q)||!within(q,pr))throw std::runtime_error("legacy_import metadata missing/unsafe");}for(const auto&[_,rel]:lv.txt){auto q=pr/path_from_utf8(rel);if(!fs::is_regular_file(q)||linkish(q)||!within(q,pr))throw std::runtime_error("legacy_import TXT missing/unsafe");}}}b.packs.push_back(std::move(p));}out.push_back(std::move(b));}std::sort(out.begin(),out.end(),[](auto&a,auto&b){return a.id<b.id;});return out;}
+}
+for(const std::string kind:{"music","effect","voice"})if(auto*mbk=d.get(kind+"_banks")){
+    if(!mbk->is_array()||mbk->array().size()>kMaxMusicBanksPerBundle)throw std::runtime_error("MissionBundle "+kind+"_banks must be an array of at most 16 banks: "+b.id);
+    const bool voice=kind=="voice";
+    const std::string folder=kind=="music"?"music/":voice?"voices/":"effects/",ext=voice?".awb":".acb";
+    std::set<std::string> banks;
+    for(const auto&row:mbk->array()){
+        if(!row.is_object())throw std::runtime_error("MissionBundle "+kind+"_banks entry not object: "+b.id);
+        const auto rel=safe_rel(row.string_or("path"));
+        const auto folded=fold(rel);
+        const auto name=folded.size()>folder.size()?folded.substr(folder.size()):std::string();
+        bool plain=!name.empty()&&name.size()<=64;
+        for(char c:name)if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.'))plain=false;
+        if(folded.rfind(folder,0)!=0||!plain||name.size()<5||name.substr(name.size()-4)!=ext)
+            throw std::runtime_error("MissionBundle "+kind+" bank must be a direct "+folder+"*"+ext+" file with a plain name: "+rel);
+        if(!banks.insert(folded).second)throw std::runtime_error("duplicate MissionBundle "+kind+" bank: "+rel);
+        auto digest=fold(row.string_or("sha256"));
+        if(!shaok(digest))throw std::runtime_error("MissionBundle "+kind+" bank requires pinned sha256: "+rel);
+        const auto path=b.dir/path_from_utf8(rel);
+        if(!fs::is_regular_file(path)||linkish(path)||!within(path,b.dir))throw std::runtime_error("MissionBundle "+kind+" bank missing/unsafe: "+rel);
+        if(fs::file_size(path)>kMaxMusicBankBytes)throw std::runtime_error("MissionBundle "+kind+" bank larger than 64 MiB: "+rel);
+        const auto bytes=read_bytes(path);
+        if(voice){
+            if(bytes.size()<32||bytes[0]!='A'||bytes[1]!='F'||bytes[2]!='S'||bytes[3]!='2')throw std::runtime_error("MissionBundle voice bank is not a CRI AWB (AFS2): "+rel);
+            const auto listRel=rel.substr(0,rel.size()-4)+"_LIST.AWE";const auto listPath=b.dir/path_from_utf8(listRel);
+            const auto listDigest=fold(row.string_or("list_sha256"));
+            if(!shaok(listDigest))throw std::runtime_error("MissionBundle voice bank requires pinned list_sha256: "+rel);
+            if(!fs::is_regular_file(listPath)||linkish(listPath)||!within(listPath,b.dir)||fs::file_size(listPath)>kMaxMusicBankBytes)throw std::runtime_error("MissionBundle voice list missing/unsafe: "+listRel);
+            const auto list=read_bytes(listPath);
+            if(list.size()<24||list[0]!='A'||list[1]!='W'||list[2]!='B'||list[3]!='E')throw std::runtime_error("MissionBundle voice list is not an AWE list (AWBE): "+listRel);
+            if(sha_bytes(list)!=listDigest)throw std::runtime_error("MissionBundle voice list sha256 mismatch: "+listRel);
+            b.music_banks.push_back({b.id,listRel,listDigest,"MissionBundles/"+b.folder+"/"+listRel,fs::absolute(listPath),{}});
+        }else if(bytes.size()<32||bytes[0]!='@'||bytes[1]!='U'||bytes[2]!='T'||bytes[3]!='F')throw std::runtime_error("MissionBundle "+kind+" bank is not a CRI ACB (@UTF): "+rel);
+        if(sha_bytes(bytes)!=digest)throw std::runtime_error("MissionBundle "+kind+" bank sha256 mismatch: "+rel);
+        b.music_banks.push_back({b.id,rel,digest,"MissionBundles/"+b.folder+"/"+rel,fs::absolute(path),voice?voice_captions(row,b.id+"/"+rel):decltype(MusicBank::captions){}});
+    }
+}auto*pa=d.get("packs");if(!pa||!pa->is_array()||pa->array().empty())throw std::runtime_error("MissionBundle packs missing: "+b.id);std::set<std::string>pids;for(auto&v:pa->array()){if(!v.is_object())throw std::runtime_error("MissionBundle pack not object");Pack p;p.id=v.string_or("id");p.name=v.string_or("name",p.id);if(auto*de=v.get("description")){if(!de->is_str())throw std::runtime_error("MissionBundle pack description must be a string: "+b.id+"/"+p.id);p.description=de->str();}p.localized=pack_localized(v,b.id+"/"+p.id);p.root=safe_rel(v.string_or("root",p.id));if(!idok(p.id)||!pids.insert(p.id).second)throw std::runtime_error("invalid/duplicate pack id: "+p.id);if(auto*x=v.get("preferred_slot"))p.preferred=manifest_slot(*x,b.id+"/"+p.id+".preferred_slot");auto parity=v.string_or("slot_parity");if(parity=="odd")p.parity=1;else if(parity=="even")p.parity=0;else if(!parity.empty())throw std::runtime_error("bad slot parity");if(p.preferred!=-1&&(p.preferred<3||p.preferred>99))throw std::runtime_error("preferred slot OOB");if(p.preferred!=-1){int q=p.preferred&1;if(p.parity!=-1&&p.parity!=q)throw std::runtime_error("preferred/parity conflict");p.parity=q;}if(auto*m=v.get("mode_config")){if(!m->is_object())throw std::runtime_error("mode_config not object");p.mode.path=safe_rel(m->string_or("path"));auto*source=m->get("source_slot");if(!source)throw std::runtime_error("mode source slot missing");p.mode.source=manifest_slot(*source,b.id+"/"+p.id+".mode_config.source_slot");p.mode.sha=fold(m->string_or("sha256"));if(p.mode.source<3||p.mode.source>99)throw std::runtime_error("mode source slot OOB");int q=p.mode.source&1;if(p.parity!=-1&&p.parity!=q)throw std::runtime_error("mode source parity conflict");p.parity=q;}if(auto*mt=v.get("mode_template")){if(!mt->is_str())throw std::runtime_error("mode_template not string");p.mode_template=mt->str();if(p.mode_template!=kVanillaParityTemplate)throw std::runtime_error("unsupported mode_template: "+p.mode_template);if(!p.mode.path.empty())throw std::runtime_error("mode_template and mode_config are mutually exclusive");}if(auto*ml=v.get("mode_limits")){if(!uses_vanilla_parity_template(p)||v.get("legacy_import"))throw std::runtime_error("mode_limits needs mode_template "+std::string(kVanillaParityTemplate)+": "+b.id+"/"+p.id);p.limits=parse_mode_limits(*ml,b.id+"/"+p.id);p.limits_json=json::canonical(*ml);}if(auto*li=v.get("legacy_import")){if(!li->is_object())throw std::runtime_error("legacy_import not object");p.legacy.enabled=true;p.legacy.mission_root=safe_rel(li->string_or("mission_root"));auto*va=li->get("variants");if(!va||!va->is_array()||va->array().empty()||va->array().size()>2)throw std::runtime_error("legacy_import variants missing/invalid");std::set<std::string> modes;for(const auto&x:va->array()){if(!x.is_object())throw std::runtime_error("legacy_import variant not object");LegacyVariant lv;lv.mode=x.string_or("mode");for(auto&c:lv.mode)c=char(std::toupper(static_cast<unsigned char>(c)));if(lv.mode!="OFFLINE"&&lv.mode!="ONLINE")throw std::runtime_error("legacy_import mode invalid");if(!modes.insert(lv.mode).second)throw std::runtime_error("legacy_import duplicate mode");lv.list=safe_rel(x.string_or("list"));lv.image=safe_rel(x.string_or("image"));auto*ta=x.get("txt");if(!ta||!ta->is_array()||ta->array().empty())throw std::runtime_error("legacy_import TXT list missing");for(const auto&t:ta->array()){if(!t.is_object())throw std::runtime_error("legacy_import TXT row invalid");auto loc=t.string_or("locale");for(auto&c:loc)c=char(std::toupper(static_cast<unsigned char>(c)));if(loc.size()!=2||!lv.txt.emplace(loc,safe_rel(t.string_or("path"))).second)throw std::runtime_error("legacy_import TXT locale invalid/duplicate");}if(auto*disp=x.get("display")){if(!disp->is_object())throw std::runtime_error("legacy_import display not object");for(const auto&[lk,dv]:disp->object()){auto loc=lk;for(auto&c:loc)c=char(std::toupper(static_cast<unsigned char>(c)));if(loc.size()!=2||!dv.is_object())throw std::runtime_error("legacy_import display locale invalid");LegacyDisplay dd{dv.string_or("name"),dv.string_or("description")};if(dd.name.empty()||dd.desc.empty()||!lv.display.emplace(loc,std::move(dd)).second)throw std::runtime_error("legacy_import display missing/duplicate");}}p.legacy.variants.push_back(std::move(lv));}}auto pr=b.dir/path_from_utf8(p.root);if(!fs::is_directory(pr)||linkish(pr)||!within(pr,b.dir))throw std::runtime_error("pack root missing/unsafe: "+p.root);if(!p.legacy.enabled){auto missions=pr/"missions";if(!fs::is_directory(missions))throw std::runtime_error("missions root missing: "+p.root);for(auto&m:fs::directory_iterator(missions))if(m.is_directory()){auto n=path_utf8(m.path().filename());if(!authored_mission_idok(n))continue;if(!fs::is_regular_file(m.path()/"MISSION.AC")||!fs::is_regular_file(m.path()/"MISSION.RMPA"))throw std::runtime_error("mission payload missing: "+n);}}if(fs::is_regular_file(pr/"pack.json")){auto pd=read_json(pr/"pack.json");if(!pd.is_object())throw std::runtime_error("pack.json not object: "+p.id);auto declared=pd.string_or("id");if(!declared.empty()&&declared!=p.id)throw std::runtime_error("pack.json id mismatch: "+p.id);}if(!p.mode.path.empty()){auto mc=pr/path_from_utf8(p.mode.path);if(!fs::is_regular_file(mc))throw std::runtime_error("mode config missing");if(!p.mode.sha.empty()&&p.mode.sha!=sha_bytes(read_bytes(mc)))throw std::runtime_error("mode config SHA mismatch");}if(p.legacy.enabled){if(p.mode.path.empty())throw std::runtime_error("legacy_import requires mode_config");auto mr=pr/path_from_utf8(p.legacy.mission_root);if(!fs::is_directory(mr)||linkish(mr)||!within(mr,pr))throw std::runtime_error("legacy_import mission root missing/unsafe");for(const auto&lv:p.legacy.variants){for(const auto&rel:{lv.list,lv.image}){auto q=pr/path_from_utf8(rel);if(!fs::is_regular_file(q)||linkish(q)||!within(q,pr))throw std::runtime_error("legacy_import metadata missing/unsafe");}for(const auto&[_,rel]:lv.txt){auto q=pr/path_from_utf8(rel);if(!fs::is_regular_file(q)||linkish(q)||!within(q,pr))throw std::runtime_error("legacy_import TXT missing/unsafe");}}}b.packs.push_back(std::move(p));}out.push_back(std::move(b));}std::sort(out.begin(),out.end(),[](auto&a,auto&b){return a.id<b.id;});return out;}
 
 inline std::vector<LegacyLoosePack> discover_legacy_loose(const fs::path&mods){
     std::vector<LegacyLoosePack> out;const auto root=mods/"MISSION";if(!fs::exists(root))return out;
@@ -448,7 +498,14 @@ inline Object validate_registry(Object o){
 inline std::string registry_text(const fs::path&p){std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("cannot read MissionBundle registry: "+p.string());return std::string((std::istreambuf_iterator<char>(f)),{});}
 inline Object parse_registry_text(std::string s,const fs::path&source){try{if(s.size()>=3&&(unsigned char)s[0]==0xef&&(unsigned char)s[1]==0xbb&&(unsigned char)s[2]==0xbf)s.erase(0,3);auto v=json::parse(s);if(!v.is_object())throw std::runtime_error("registry root not object");return validate_registry(v.object());}catch(const std::exception&e){throw std::runtime_error("invalid MissionBundle registry "+source.string()+": "+e.what());}}
 inline void atomic_registry_file(const fs::path&p,std::string_view data){atomicfile::write(p,data);if(registry_text(p)!=data)throw std::runtime_error("MissionBundle registry post-publish verification failed");}
-inline bool established_registry_evidence(const fs::path&mods){if(fs::is_regular_file(mods/".edf6ml"/"state"/"SLOT_HISTORY.json")||fs::is_regular_file(mods/".edf6ml"/"state"/"SLOT_HISTORY.backup.json"))return true;auto shadow=mods/".edf6ml"/"shadow";for(auto name:{"MISSION_ACTIVE_SLOT_MAP.tsv","MODE_CONFIG_LIST_V1.tsv","MISSION_SLOT_REGISTRY_NEXT.json"})if(fs::is_regular_file(shadow/name))return true;auto old=mods/"MissionBundles"/"_runtime";for(auto name:{"ACTIVE_SLOT_MAP.tsv","MODE_CONFIG_LIST_V1.tsv"})if(fs::is_regular_file(old/name))return true;return false;}
+inline constexpr std::string_view kSlotHistory="edf6ml-slot-history-v1";
+// The slot history is written early, also by a preparation that then fails. When that was the very first one, nothing was
+// published and the history names no registry: there is no registry to lose, and the next start must not be refused.
+inline bool history_of_failed_first_start(const fs::path&state,const fs::path&history){
+    for(auto name:{"PACKAGE_SET.json","MOD_SET.json"})if(fs::exists(state/name))return false;
+    const auto text=registry_text(history);return text.find(kSlotHistory)!=std::string::npos&&text.find("MISSION_SLOT_REGISTRY")==std::string::npos;
+}
+inline bool established_registry_evidence(const fs::path&mods){const auto state=mods/".edf6ml"/"state";for(auto name:{"SLOT_HISTORY.json","SLOT_HISTORY.backup.json"})if(fs::is_regular_file(state/name)&&!history_of_failed_first_start(state,state/name))return true;auto shadow=mods/".edf6ml"/"shadow";for(auto name:{"MISSION_ACTIVE_SLOT_MAP.tsv","MODE_CONFIG_LIST_V1.tsv","MISSION_SLOT_REGISTRY_NEXT.json"})if(fs::is_regular_file(shadow/name))return true;auto old=mods/"MissionBundles"/"_runtime";for(auto name:{"ACTIVE_SLOT_MAP.tsv","MODE_CONFIG_LIST_V1.tsv"})if(fs::is_regular_file(old/name))return true;return false;}
 inline Object load_registry(const fs::path&mods){
     const auto primary=registry_path(mods),backup=registry_backup_path(mods);
     if(fs::exists(primary)){if(!fs::is_regular_file(primary))throw std::runtime_error("MissionBundle registry primary is not a file");return parse_registry_text(registry_text(primary),primary);}
@@ -480,7 +537,6 @@ inline std::set<int> flat_config_mission_slots(const fs::path&p){
     return out;
 }
 
-inline constexpr std::string_view kSlotHistory="edf6ml-slot-history-v1";
 inline fs::path slot_history_path(const fs::path&mods){return mods/".edf6ml"/"state"/"SLOT_HISTORY.json";}
 inline fs::path slot_history_backup_path(const fs::path&mods){return mods/".edf6ml"/"state"/"SLOT_HISTORY.backup.json";}
 inline Object empty_slot_history(){Object r;r["format"]=std::string(kSlotHistory);r["version"]=1.0;r["slots"]=Object{};return r;}
@@ -580,6 +636,36 @@ inline std::vector<AuthoredMission> authored(const fs::path&pack){
 }
 // Stable per-mission LIST field2 display key. It does not depend on the runtime slot, so the
 // key (and any game state the game keys by it) survives slot reallocation.
+// Optional per-pack display data (bundle.json, packs[]):
+//   "localized": {"JA":{"name":"..","description":".."},"KR":{..},"CN":{..},"SC":{..},"EN":{..}}
+// Missing texts fall back to the pack's own name/description.
+inline std::map<std::string,PackText> pack_localized(const Value&v,const std::string&id){
+    std::map<std::string,PackText> out;const auto*l=v.get("localized");if(!l)return out;
+    if(!l->is_object())throw std::runtime_error("pack localized must be an object: "+id);
+    for(const auto&[loc,e]:l->object()){
+        if(std::find(kMissionLocales.begin(),kMissionLocales.end(),loc)==kMissionLocales.end())throw std::runtime_error("pack localized locale unsupported: "+id+" "+loc);
+        if(!e.is_object())throw std::runtime_error("pack localized entry must be an object: "+id+" "+loc);
+        PackText t;for(const auto&[k,x]:e.object()){if(k!="name"&&k!="description")throw std::runtime_error("pack localized key unsupported: "+id+" "+loc+"."+k);if(!x.is_str())throw std::runtime_error("pack localized value must be a string: "+id+" "+loc+"."+k);(k=="name"?t.name:t.desc)=x.str();}
+        out.emplace(loc,std::move(t));
+    }
+    return out;
+}
+inline std::map<std::string,std::map<std::string,std::string>> voice_captions(const Value&row,const std::string&id){
+    std::map<std::string,std::map<std::string,std::string>> out;const auto*c=row.get("captions");if(!c)return out;
+    if(!c->is_object())throw std::runtime_error("voice bank captions must be an object: "+id);
+    for(const auto&[line,texts]:c->object()){
+        bool plain=!line.empty()&&line.size()<=64;for(char k:line)if(!((k>='A'&&k<='Z')||(k>='a'&&k<='z')||(k>='0'&&k<='9')||k=='_'))plain=false;
+        if(!plain)throw std::runtime_error("voice bank caption has a bad line name: "+id+" "+line);
+        if(!texts.is_object()||!texts.get("EN"))throw std::runtime_error("voice bank caption must be an object with EN: "+id+" "+line);
+        for(const auto&[loc,x]:texts.object()){
+            if(std::find(kMissionLocales.begin(),kMissionLocales.end(),loc)==kMissionLocales.end())throw std::runtime_error("voice bank caption locale unsupported: "+id+" "+line+"."+loc);
+            if(!x.is_str()||x.str().empty()||x.str().size()>kMaxVoiceCaptionBytes)throw std::runtime_error("voice bank caption must be a text of 1 to 2000 bytes: "+id+" "+line+"."+loc);
+            for(unsigned char k:x.str())if(k<0x20)throw std::runtime_error("voice bank caption must be one line: "+id+" "+line+"."+loc);
+            out[line][loc]=x.str();
+        }
+    }
+    return out;
+}
 inline std::string thumbnail_display_key(const Bundle&b,const Pack&p,const std::string&missionId){return "EDF6ML/"+sha(b.id+"\n"+p.id).substr(0,12)+"_"+missionId;}
 // Game rule for mission thumbnails: RAB entry name = field2 with '\' and '/' turned into '_', plus ".dds".
 inline std::string thumbnail_entry_name(std::string key){for(auto&c:key)if(c=='/'||c=='\\')c='_';return key+".dds";}
@@ -756,7 +842,7 @@ inline std::vector<SemanticOverlay> build_display_overlays(publish::Transaction&
     // no names for authored MissionBundles and for missing locales.
     // Keep explicit legacy display labels authoritative and supply a stable
     // English fallback for the remaining required languages. The pack's own "description" (bundle.json)
-    // is the mode description in every language; without one the text names the bundle and the pack.
+    // is the mode description in every language without its own "localized" text; without one the text names the bundle and the pack.
     std::map<std::string,Array> byLocale;
     constexpr std::array<std::string_view,5> locales={"EN","JA","KR","CN","SC"};
     for(const auto&a:allocs){
@@ -780,6 +866,10 @@ inline std::vector<SemanticOverlay> build_display_overlays(publish::Transaction&
                         if(hit!=variant.display.end()){name=hit->second.name;desc=hit->second.desc;}
                         break;
                     }
+                }
+                if(auto t=pack.localized.find(std::string(loc));t!=pack.localized.end()){
+                    if(!t->second.name.empty())name=t->second.name+" ("+title+")";
+                    if(!t->second.desc.empty())desc=t->second.desc;
                 }
                 auto&ops=byLocale[std::string(loc)];
                 display_add_record(ops,nameKey,name);
@@ -836,7 +926,7 @@ inline Result prepare(const fs::path&mods,publish::Transaction&tx,const SourceHa
     Result r;auto bs=discovered?std::move(*discovered):discover(mods);auto hakkenPacks=hakken::discover_modes(mods);r.legacy_loose=discover_legacy_loose(mods);auto reg=load_registry(mods);migrate_known_legacy_compat_rows(reg,r.legacy_loose);
     std::set<int> legacySlots;for(const auto&p:r.legacy_loose)legacySlots.insert(p.slot);auto historicalSlots=reconcile_slot_history(mods,reg,r.legacy_loose);legacySlots.insert(historicalSlots.begin(),historicalSlots.end());r.allocations=allocate(bs,reg,legacySlots);auto hakkenAllocated=prepare_hakken_modes(game,mods,reg,hakkenPacks);r.hakken_loose=hakkenAllocated.size();
     std::string identity=json::canonical(Value(reg));std::set<std::string> depPaths;Array activeBundles;
-    for(auto&b:bs){for(const auto&plugin:b.runtime_plugins)r.runtime_plugins.push_back(plugin);auto fp=bundle_fingerprint_record(b,mods,index);identity+=b.id+"@"+b.version+"="+fp.effective;r.bundle_fingerprints.emplace_back(Value(fp.row));Object brief;brief["id"]=b.id;brief["version"]=b.version;brief["effective"]=fp.effective;activeBundles.emplace_back(Value(std::move(brief)));for(const auto&d:b.dependencies)depPaths.insert(d.path);}
+    for(auto&b:bs){for(const auto&plugin:b.runtime_plugins)r.runtime_plugins.push_back(plugin);for(const auto&bank:b.music_banks)r.music_banks.push_back(bank);auto fp=bundle_fingerprint_record(b,mods,index);identity+=b.id+"@"+b.version+"="+fp.effective;r.bundle_fingerprints.emplace_back(Value(fp.row));Object brief;brief["id"]=b.id;brief["version"]=b.version;brief["effective"]=fp.effective;activeBundles.emplace_back(Value(std::move(brief)));for(const auto&d:b.dependencies)depPaths.insert(d.path);}
     if(!r.legacy_loose.empty()){
         std::string legacyIdentity="legacy.loose";Object fp;fp["bundle_id"]="legacy.loose";fp["version"]="direct-v1";fp["files"]=0.0;
         for(const auto&p:r.legacy_loose){auto sc=legacy_loose_session_fingerprint_record(p,mods);legacyIdentity+=";"+two(p.slot)+"="+sc.at("active_content_sha256").str();depPaths.insert(p.rel);for(const auto&m:p.metadata_rel)depPaths.insert(m);Object ai;ai["logical_key"]="legacy.loose/mp"+two(p.slot);ai["physical_slot"]=double(p.slot);r.allocation_identities.emplace_back(Value(std::move(ai)));sc["physical_slot"]=double(p.slot);r.session_content.emplace_back(Value(std::move(sc)));}

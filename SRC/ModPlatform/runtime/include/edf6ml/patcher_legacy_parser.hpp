@@ -15,12 +15,15 @@
 
 namespace edf6ml::patcher::legacy {
 
+// An aob or alloc in file order. value: RVA of the hit, or index into FilePlan::allocations.
+struct Symbol { bool is_alloc=false; std::string name; std::uint64_t value=0; std::string size_text; };
 struct ParseResult {
     bool ok=false;
     std::string error;
     std::size_t line=0;
     std::size_t aob_count=0;
     std::unordered_map<std::string,Expr> labels;
+    std::vector<Symbol> symbols;
 };
 struct PatternByte { std::uint8_t value=0,mask=0; };
 
@@ -166,7 +169,7 @@ inline ParseResult Parse(std::string_view text,std::string name,const std::uint8
             if(!ValidLabel(sym)) return fail("aob-label");
             std::vector<PatternByte> pv;if(!ParsePattern(pat,pv)) return fail("aob-pattern");
             std::size_t hit=0;if(!FindPatternFirst(module,module_size,pv,hit)) return fail("aob-not-found:"+sym);
-            labels[sym]={BaseKind::Module,std::uint64_t(hit),0};++rr.aob_count;continue;
+            labels[sym]={BaseKind::Module,std::uint64_t(hit),0};++rr.aob_count;rr.symbols.push_back({false,sym,std::uint64_t(hit),{}});continue;
         }
         if(command=="alloc") {
             std::istringstream as(arg);std::vector<std::string> a;std::string q;while(as>>q)a.push_back(q);
@@ -178,7 +181,7 @@ inline ParseResult Parse(std::string_view text,std::string name,const std::uint8
             Expr near_expr{BaseKind::Module,0,0};
             if(a.size()==3&&!ParseAddress(a[2],labels,near_expr)) return fail("alloc-target");
             std::uint32_t id=std::uint32_t(plan.allocations.size());
-            plan.allocations.push_back({id,sz,near_expr});labels[a[0]]={BaseKind::Allocation,id,0};continue;
+            plan.allocations.push_back({id,sz,near_expr});labels[a[0]]={BaseKind::Allocation,id,0};rr.symbols.push_back({true,a[0],id,a[1]});continue;
         }
         if(command=="label") {
             if(!ValidLabel(arg)) return fail("label");

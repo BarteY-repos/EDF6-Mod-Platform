@@ -28,7 +28,7 @@ struct Callbacks {
     bool (*read)(void*, std::uintptr_t, void*, std::size_t){};
     bool (*write)(void*, std::uintptr_t, const void*, std::size_t){};
 };
-struct FileResult { bool ok=false; std::string error; std::size_t allocation_count=0; std::size_t write_region_count=0; };
+struct FileResult { bool ok=false; std::string error; std::size_t allocation_count=0; std::size_t write_region_count=0; std::vector<void*> allocations; };
 
 inline bool HexDecode(std::string_view s,std::vector<std::uint8_t>& out){
     if(s.size()%2)return false;
@@ -150,7 +150,7 @@ inline FileResult ExecuteFile(const FilePlan& plan,const Callbacks& cb){
             r.error="write-failed-rolled-back";cleanup();return r;
         }
     }
-    r.ok=true;r.allocation_count=allocs.size();r.write_region_count=regions.size();
+    r.ok=true;r.allocation_count=allocs.size();r.write_region_count=regions.size();r.allocations=allocs;
     // Successful allocations intentionally remain resident for injected code/data.
     return r;
 }
